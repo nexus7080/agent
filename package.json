@@ -1,0 +1,23 @@
+{
+  "name": "agent-sandbox-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "HTTP server that forwards requests to Claude Code running in per-session gVisor sandboxes",
+  "engines": {
+    "node": ">=26"
+  },
+  "bin": {
+    "agent": "cli/agent.js"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "dockerode": "^4.0.2",
+    "express": "^5.2.1",
+    "tar-stream": "^3.1.7"
+  }
+}

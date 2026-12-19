@@ -1,0 +1,93 @@
+name: agent-sandbox
+
+# One bridge network. Sandboxes reach the internet directly through the default
+# gateway, and reach auth-proxy by DNS name.
+networks:
+  agent-net:
+    name: agent-net
+
+services:
+  orchestrator:
+    build: .
+    image: agent-orchestrator:latest
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      PORT: 3000
+      API_TOKEN: ${API_TOKEN:-}
+      SANDBOX_RUNTIME: ${SANDBOX_RUNTIME:-runc}
+      SANDBOX_IMAGE: ${SANDBOX_IMAGE:-agent-sandbox:latest}
+      SANDBOX_NETWORK: agent-net
+      # Off by default. On, agents run as uid 0 with the capabilities apt needs
+      # — see .env.example before enabling, and never pair it with runc.
+      SANDBOX_ROOT: ${SANDBOX_ROOT:-0}
+      # Escape hatches; SANDBOX_ROOT sets sane values for all three.
+      SANDBOX_USER: ${SANDBOX_USER:-}
+      SANDBOX_UID: ${SANDBOX_UID:-}
+      SANDBOX_CAP_ADD: ${SANDBOX_CAP_ADD:-}
+      # No model is configured here. A session names its own, chosen from what
+      # GET /agents reports; these only tune how that list is obtained.
+      OPENCODE_FREE_ONLY: ${OPENCODE_FREE_ONLY:-1}
+      CODEX_CLIENT_VERSION: ${CODEX_CLIENT_VERSION:-0.147.0}
+      MODELS_CACHE_TTL_MS: ${MODELS_CACHE_TTL_MS:-600000}
+      # Quota readings decay far faster than model lists — see .env.example.
+      USAGE_CACHE_TTL_MS: ${USAGE_CACHE_TTL_MS:-60000}
+      SANDBOX_MEMORY_MB: ${SANDBOX_MEMORY_MB:-2048}
+      SANDBOX_CPUS: ${SANDBOX_CPUS:-1}
+      SANDBOX_PIDS_LIMIT: ${SANDBOX_PIDS_LIMIT:-512}
+      TURN_TIMEOUT_MS: ${TURN_TIMEOUT_MS:-900000}
+      IDLE_TIMEOUT_MS: ${IDLE_TIMEOUT_MS:-600000}
+      MAX_TURNS: ${MAX_TURNS:-40}
+      MAX_SESSIONS: ${MAX_SESSIONS:-20}
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-67108864}
+      AUTH_PROXY_ADMIN_URL: http://auth-proxy:8080
+    volumes:
+      # Grants the orchestrator host-root-equivalent power. Contained only by
+      # the orchestrator being trusted code — hence UUID validation and argv
+      # arrays everywhere it touches Docker.
+      - /var/run/docker.sock:/var/run/docker.sock
+    networks: [agent-net]
+    depends_on: [auth-proxy]
+
+  # Holds the ONLY copy of the credentials, in memory, seeded over
+  # PUT /_admin/token after the stack is up. Reachable from sandboxes by DNS.
+  #
+  # Credential slots are seeded independently: anthropic (claude), chatgpt
+  # (codex), and deepseek (dsh). Seed the ones you intend to use.
+  #
+  # Published on LOOPBACK ONLY so the credential can be seeded from the host.
+  # This is a real widening — it used to be reachable from no host port at all —
+  # but only for processes already on the host, which have the Docker socket and
+  # so already outrank this. Keep the 127.0.0.1 prefix: a bare "18080:8080"
+  # would publish the proxy on every interface.
+  #
+  # Only the HOST side is configurable. The container port stays 8080 because
+  # that is what sandboxes resolve (ANTHROPIC_BASE_URL=http://auth-proxy:8080)
+  # and what AUTH_PROXY_ADMIN_URL above points at, neither of which touches the
+  # host's port space.
+  #
+  # NOTE: `restart: unless-stopped` now means a restarted proxy comes back with
+  # empty credential slots and 503s until reseeded. That is the trade for
+  # keeping the tokens off disk.
+  auth-proxy:
+    build: ./auth-proxy
+    image: agent-auth-proxy:latest
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:${PROXY_HOST_PORT:-18080}:8080"
+    environment:
+      PROXY_PORT: 8080
+      PROXY_ADMIN_TOKEN: ${PROXY_ADMIN_TOKEN:?PROXY_ADMIN_TOKEN is required}
+      PROXY_MAX_REQUESTS_PER_SESSION: ${PROXY_MAX_REQUESTS_PER_SESSION:-500}
+      # Quota reporting (GET /_usage/:provider). Both upstreams are
+      # undocumented vendor endpoints, so they are overridable without a
+      # release; the User-Agents only pick which rate-limit bucket the call
+      # lands in. No credential among them — the proxy reads quota with the
+      # same seeded token it uses for turns.
+      PROXY_USAGE_TIMEOUT_MS: ${PROXY_USAGE_TIMEOUT_MS:-10000}
+      CLAUDE_CODE_USER_AGENT: ${CLAUDE_CODE_USER_AGENT:-claude-code/2.1.226}
+      CODEX_USER_AGENT: ${CODEX_USER_AGENT:-codex_cli_rs/0.56.0}
+      ANTHROPIC_USAGE_URL: ${ANTHROPIC_USAGE_URL:-}
+      CHATGPT_USAGE_URL: ${CHATGPT_USAGE_URL:-}
+    networks: [agent-net]

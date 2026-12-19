@@ -1,0 +1,87 @@
+<!doctype html>
+<!--
+  Structure only. No inline <script> and no inline <style>: the /ui mount sends
+  a CSP of default-src 'self', which blocks both — see src/server.js.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>agent-sandbox</title>
+    <link rel="stylesheet" href="app.css" />
+    <script type="module" src="app.js"></script>
+  </head>
+  <body>
+    <!-- Shown only when the API answers 401. A deployment running with an empty
+         API_TOKEN never sees this. -->
+    <section id="login" hidden>
+      <form id="login-form">
+        <h1>agent-sandbox</h1>
+        <label for="token">API token</label>
+        <input id="token" type="password" autocomplete="off" spellcheck="false" />
+        <button type="submit">continue</button>
+        <p id="login-error" class="error"></p>
+      </form>
+    </section>
+
+    <div id="app" hidden>
+      <header>
+        <strong>agent-sandbox</strong>
+        <div id="quota"></div>
+        <button id="signout" type="button">sign out</button>
+      </header>
+
+      <main>
+        <aside>
+          <form id="new-form">
+            <h2>new session</h2>
+            <select id="new-agent" aria-label="agent"></select>
+            <select id="new-model" aria-label="model"></select>
+            <select id="new-volume" aria-label="workspace"></select>
+            <button id="new-create" type="submit">create</button>
+            <p id="new-error" class="error"></p>
+          </form>
+
+          <h2>sessions</h2>
+          <ul id="sessions"></ul>
+
+          <h2>workspaces</h2>
+          <ul id="volumes"></ul>
+        </aside>
+
+        <section id="empty">
+          <p>Select a session, or create one.</p>
+        </section>
+
+        <section id="session" hidden>
+          <div id="session-head">
+            <div>
+              <code id="session-title"></code>
+              <div id="session-meta"></div>
+            </div>
+            <button id="session-delete" type="button">delete</button>
+          </div>
+
+          <div id="transcript"></div>
+
+          <form id="composer">
+            <textarea id="prompt" rows="3" placeholder="prompt — Enter to send, Shift+Enter for a newline"></textarea>
+            <div class="row">
+              <button id="send" type="submit">send</button>
+              <button id="stop" type="button" disabled>stop</button>
+              <span id="composer-status"></span>
+            </div>
+          </form>
+
+          <div id="files">
+            <input id="file-path" value="." aria-label="workspace path" />
+            <button id="file-ls" type="button">ls</button>
+            <button id="file-get" type="button">download</button>
+            <input id="file-input" type="file" aria-label="upload" />
+            <pre id="file-out"></pre>
+          </div>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>
