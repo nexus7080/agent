@@ -191,7 +191,7 @@ export const config = {
     reaperIntervalMs: int("REAPER_INTERVAL_MS", 60 * 1000),
     maxTurns: int("MAX_TURNS", 40),
     maxUploadBytes: int("MAX_UPLOAD_BYTES", 64 * 1024 * 1024),
-    maxSessions: int("MAX_SESSIONS", 20),
+    maxSessions: int("MAX_SESSIONS", 200),
     // Replay buffer per session, holding the current or most recent turn so a
     // late subscriber to GET /sessions/:id/events sees what it missed. One
     // turn, not a rolling window — see src/events.js. Worst case is this times
