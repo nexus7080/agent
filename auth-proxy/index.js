@@ -9,11 +9,8 @@
  * Claude goes to /v1/*, Codex to /chatgpt/<session-id>/*, and DSH to
  * /deepseek/<session-id>/v1/*. Each provider's credential is seeded separately.
  *
- * The credentials live in memory and arrive over PUT /_admin/token. There is
- * no boot-time credential, so they are absent from .env, from the compose file
- * and from `docker inspect`, and rotating one is a request rather than a
- * restart. The cost is that a restart needs a re-seed — deliberate, since the
- * alternative is a copy of the credential sitting on disk.
+ * PUT /_admin/token updates the in-memory credentials until restart. Only
+ * DeepSeek can also be seeded at startup from the proxy environment.
  *
  * What this does NOT prevent (by construction, and unfixable): a compromised
  * agent can still *call* this proxy and consume quota. That is bounded here by
@@ -216,7 +213,7 @@ function isListing(req, upstreamPath) {
 }
 
 /**
- * One credential slot per provider. Seeded exclusively over PUT /_admin/token.
+ * One credential slot per provider.
  *
  * `accountId` is only meaningful for chatgpt, where the backend wants the
  * account alongside the token.
@@ -224,6 +221,22 @@ function isListing(req, upstreamPath) {
  * @type {Map<string, {value: string, accountId: string|null, expiresAt: number|null, source: string, seededAt: number}>}
  */
 const credentials = new Map();
+
+function storeCredential(provider, value, source, expiresAt = null, accountId = null) {
+  credentials.set(provider, { value, accountId, expiresAt, source, seededAt: Date.now() });
+}
+
+function seedDeepSeek(key) {
+  if (!key) return;
+  if (!PROVIDERS.deepseek.accepts.test(key)) {
+    console.warn("[auth-proxy] Ignoring invalid DEEPSEEK_API_KEY. DeepSeek requires manual seeding.");
+    return;
+  }
+  storeCredential("deepseek", key, "environment");
+  console.log("[auth-proxy] DeepSeek credential seeded from environment");
+}
+
+seedDeepSeek(process.env.DEEPSEEK_API_KEY);
 
 /**
  * Resolve a provider's credential, or the reason there isn't one.
@@ -428,13 +441,8 @@ app.put("/_admin/token", requireAdmin, (req, res) => {
     });
   }
 
-  credentials.set(provider, {
-    value: accessToken,
-    accountId: typeof accountId === "string" && accountId ? accountId : null,
-    expiresAt,
-    source: String(source),
-    seededAt: Date.now(),
-  });
+  storeCredential(provider, accessToken, String(source), expiresAt,
+    typeof accountId === "string" && accountId ? accountId : null);
 
   const expires = expiresAt === null ? "no known expiry" : new Date(expiresAt).toISOString();
   console.log(`[auth-proxy] ${provider} credential seeded from "${String(source)}" (${expires})`);
@@ -573,13 +581,13 @@ function mergeBeta(clientValue) {
   return [...parts].join(",");
 }
 
-app.listen(PORT, () => {
-  console.log(`[auth-proxy] listening on ${PORT} (cap ${MAX_PER_SESSION}/session)`);
+const server = app.listen(PORT, () => {
+  console.log(`[auth-proxy] listening on ${server.address().port} (cap ${MAX_PER_SESSION}/session)`);
   console.log(`[auth-proxy]   /v1/*                   → ${PROVIDERS.anthropic.upstream}`);
   console.log(`[auth-proxy]   /chatgpt/<session-id>/* → ${PROVIDERS.chatgpt.upstream}`);
   console.log(`[auth-proxy]   /deepseek/<session-id>/* → ${PROVIDERS.deepseek.upstream}`);
   for (const [name, spec] of Object.entries(PROVIDERS)) {
     if (spec.usage) console.log(`[auth-proxy]   /_usage/${name}${" ".repeat(Math.max(0, 16 - name.length))}→ ${spec.usage.url}`);
   }
-  console.warn("[auth-proxy] no credentials yet — every request 503s until PUT /_admin/token");
+  if (!credentials.size) console.warn("[auth-proxy] no credentials yet — every request 503s until PUT /_admin/token");
 });

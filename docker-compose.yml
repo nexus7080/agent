@@ -50,8 +50,7 @@ services:
     networks: [agent-net]
     depends_on: [auth-proxy]
 
-  # Holds the ONLY copy of the credentials, in memory, seeded over
-  # PUT /_admin/token after the stack is up. Reachable from sandboxes by DNS.
+  # Attaches credentials to outbound requests. Reachable from sandboxes by DNS.
   #
   # Credential slots are seeded independently: anthropic (claude), chatgpt
   # (codex), and deepseek (dsh). Seed the ones you intend to use.
@@ -67,9 +66,7 @@ services:
   # and what AUTH_PROXY_ADMIN_URL above points at, neither of which touches the
   # host's port space.
   #
-  # NOTE: `restart: unless-stopped` now means a restarted proxy comes back with
-  # empty credential slots and 503s until reseeded. That is the trade for
-  # keeping the tokens off disk.
+  # A restart clears manual seeds and reloads the optional DeepSeek key.
   auth-proxy:
     build: ./auth-proxy
     image: agent-auth-proxy:latest
@@ -79,6 +76,7 @@ services:
     environment:
       PROXY_PORT: 8080
       PROXY_ADMIN_TOKEN: ${PROXY_ADMIN_TOKEN:?PROXY_ADMIN_TOKEN is required}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
       PROXY_MAX_REQUESTS_PER_SESSION: ${PROXY_MAX_REQUESTS_PER_SESSION:-500}
       # Quota reporting (GET /_usage/:provider). Both upstreams are
       # undocumented vendor endpoints, so they are overridable without a

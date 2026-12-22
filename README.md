@@ -21,12 +21,9 @@ client ──HTTP/SSE──> orchestrator ──creates──> sandbox (runtime=
                                                          (unrestricted, unlogged)
 ```
 
-**The design decision worth understanding:** the sandbox holds **no credential**.
-Each agent is pointed at `auth-proxy`, which holds the tokens in memory
-(seeded over `PUT /_admin/token`, never from `.env`) and attaches them outside the
-sandbox boundary. With open egress you cannot stop a
-prompt-injected agent from exfiltrating a token it can read — so it isn't given
-one. Token theft is structurally impossible rather than merely blocked.
+**The sandbox receives no provider credential.** Each agent sends requests
+through `auth-proxy`, which holds active credentials in memory and attaches
+them to outbound requests outside the sandbox.
 
 The proxy accepts an Anthropic subscription token for Claude Code, a ChatGPT
 subscription token for Codex, and a DeepSeek API key for DSH. OpenCode's free
@@ -98,10 +95,9 @@ docker compose up -d --build
 
 ### 3. Seed the credentials
 
-Credentials are **not** in `.env`. auth-proxy boots with empty slots and
-503s every proxied request until you seed them, which keeps the tokens out of the
-compose file, out of `docker inspect`, and off disk entirely. The cost is that a
-proxy restart needs a reseed.
+By default, the proxy starts with empty credential slots. Use `PUT /_admin/token`
+to seed them after each restart. A request to an unseeded provider returns
+HTTP 503. DeepSeek also supports automatic seeding at startup.
 
 Credential slots are seeded independently. The auth proxy's `GET /healthz` lists which are
 filled (names only, never values), which is the quickest way to diagnose "one
@@ -167,6 +163,17 @@ login` again first if the refresh window has also lapsed.
 ---
 
 #### DeepSeek Harness (`dsh`)
+
+For **automatic seeding**, set `DEEPSEEK_API_KEY` in the server's `.env`
+before starting Compose. To change or remove the key later, edit `.env` and
+run `docker compose up -d auth-proxy`. Only the proxy receives the real key.
+Anyone who can read that file or inspect the proxy container can see it.
+An empty or missing value leaves the slot empty. An invalid format logs a
+warning and leaves manual seeding available. Startup checks the format only.
+
+For **manual seeding**, leave the variable blank to keep the key out of the
+container configuration. A manual seed overrides a configured key until the
+proxy restarts, when it reloads the environment value.
 
 Run this from your local checkout and paste your DeepSeek API key at the hidden
 prompt. The script connects over SSH and uses the proxy settings from your
