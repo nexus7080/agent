@@ -446,7 +446,7 @@ this set. Unrecognized upstream shapes become `raw` rather than being dropped.
 | `text` | `role` (`"assistant"`\|`"user"`), `text` | **the model's actual output** |
 | `thinking` | `text` (string\|null) | `null` text for claude (content withheld), populated summary for codex |
 | `tool_use` | `name`, `input` (object\|null), `id` (string\|null) | a tool call |
-| `tool_result` | `id`, `isError` (bool), `content` (string\|null) | pairs with `tool_use` by `id`; `content` truncated at 2000 chars with a `… [N chars]` suffix |
+| `tool_result` | `id`, `isError` (bool), `content` (string\|null) | pairs with `tool_use` by `id`. Claude, Codex and OpenCode cap content at 2000 characters. DSH reports clipping with `truncated: true`. |
 | `result` | `subtype`, `isError`, `text`, `durationMs`, `numTurns`, `usage`, `totalCostUsd` | end-of-agent-run summary; every field except `subtype`/`isError` may be `null` |
 | `error` | `message`, `detail` (string\|null) | see below — **not necessarily fatal** |
 | `turn_end` | `exitCode` (number\|null), `agentSessionId` | last event of a turn |
@@ -455,11 +455,19 @@ this set. Unrecognized upstream shapes become `raw` rather than being dropped.
 Events may additionally carry `agentSessionId` (opencode and echo stamp it on
 every event; claude/codex report it on a `system` event).
 
+DSH bounds strings in its JSON output to 8192 UTF-8 bytes. When it clips
+assistant text, the server queues that event and subsequent events until
+the end of the run. It restores the text from the final answer or the saved
+session log, preserving event order. Restored events carry
+`upstreamTruncated: true`. Events that remain incomplete carry
+`truncated: true`. For unrecovered assistant text the server also emits an
+`error` event. These flags are independent of replay eviction on `tail_start`.
+
 Rules a client must follow:
 
 1. **The answer is the concatenation of `text` events with `role: "assistant"`.**
-   Do not read `result.text`: it is populated only for `claude` and is `null` for
-   `opencode` and `codex` by design.
+   Do not append `result.text`. DSH repeats its last nonempty assistant message
+   there, and other agents may omit it.
 2. **Completion is `turn_end`, not `result`.** `result` is absent on some failure
    paths; `turn_end` is emitted on every path, including aborts.
 3. `turn_end.exitCode === 0` is success. Non-zero is preceded by an `error` event
@@ -635,7 +643,7 @@ B=$(curl -s -XPOST -H "$H" -H 'content-type: application/json' \
 | `SANDBOX_RUNTIME` | `runc` | `kata` is the real isolation boundary; `runc` is not |
 
 Hard-coded: `POST /sessions` body ≤64 KB, `POST /messages` body ≤4 MB, SSE
-heartbeat every 15 s, `tool_result.content` truncated at 2000 chars,
+heartbeat every 15 s, Claude, Codex and OpenCode tool results capped at 2000 chars,
 `error.detail` stderr tail 4 KB.
 
 ---

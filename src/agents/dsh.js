@@ -111,6 +111,14 @@ export function normalize(line) {
   } catch {
     return [{ type: "raw", text: line }];
   }
+  const events = normalizeEvent(event);
+  if (event.truncated) {
+    for (const item of events) item.truncated = true;
+  }
+  return events;
+}
+
+function normalizeEvent(event) {
   switch (event.type) {
     case "session":
       return [{ type: "system", subtype: "session", agentSessionId: event.sessionId }];
@@ -129,8 +137,81 @@ export function normalize(line) {
     case "error":
       return [{ type: "error", message: event.message }];
     case "status":
-      return [{ type: "system", subtype: event.phase }];
+      return [{ type: "system", subtype: event.phase, turn: event.turn, step: event.step }];
     default:
       return [{ type: "raw", payload: event }];
   }
+}
+
+// DSH bounds each JSON string to 8 KiB. Its lossless final.text joins all
+// text blocks in the last nonempty assistant message, not the entire run.
+// Stream normally until a clipped answer, then hold the tail in order.
+export function createOutput(id, emit) {
+  const pending = [];
+  const clipped = [];
+  let step = { blocks: [] };
+  let last;
+  let final;
+
+  return {
+    push(event) {
+      if (event.type === "system" && event.subtype === "step_start") {
+        step = { key: `${event.turn}:${event.step}`, blocks: [] };
+      }
+      if (event.type === "text") {
+        if (event.truncated && !step.clipped) {
+          step.clipped = true;
+          clipped.push(step);
+        }
+        step.blocks.push(event);
+        if (event.text || event.truncated) last = step;
+      }
+      if (event.type === "result" && !event.truncated) final = event.text;
+      if (clipped.length) pending.push(event);
+      else emit(event);
+    },
+
+    async finish(agentSessionId) {
+      if (!clipped.length) return;
+      if (last?.clipped && typeof final === "string") restoreFinal(last.blocks, final);
+      const missing = clipped.filter(message => message.blocks.some(block => block.truncated));
+      if (missing.length && agentSessionId) {
+        try {
+          const saved = await stateCommand(id, ["messages", home(id), agentSessionId,
+            JSON.stringify(missing.map(message => message.key))]);
+          for (const { key, blocks } of missing) {
+            blocks.forEach((block, i) => restore(block, saved[key]?.[i]));
+          }
+        } catch {
+          // A cancelled or failed run may have no readable log. Keep the
+          // original flagged events and report the incomplete response below.
+        }
+      }
+      for (const event of pending) {
+        emit(event);
+        if (event.type === "text" && event.truncated) {
+          emit({ type: "error", message: "DSH truncated assistant text and the full message was unavailable" });
+        }
+      }
+    },
+  };
+}
+
+function restoreFinal(blocks, final) {
+  const index = blocks.findIndex(block => block.truncated);
+  const prefix = blocks.slice(0, index).map(block => block.text).join("");
+  const rest = blocks.slice(index + 1);
+  // With two gaps the block boundaries are ambiguous. Read the native
+  // blocks instead of guessing where to split the answer.
+  if (rest.some(block => block.truncated)) return;
+  const suffix = rest.map(block => block.text).join("");
+  if (!final.startsWith(prefix) || !final.endsWith(suffix)) return;
+  restore(blocks[index], final.slice(prefix.length, final.length - suffix.length));
+}
+
+function restore(block, text) {
+  if (!block.truncated || !text || !text.startsWith(block.text ?? "")) return;
+  block.text = text;
+  block.upstreamTruncated = true;
+  delete block.truncated;
 }

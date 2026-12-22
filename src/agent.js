@@ -153,6 +153,7 @@ export async function runTurn({
   const argv = adapter.buildArgv({ prompt, sessionId, agentSessionId, firstTurn, model });
 
   let discovered = agentSessionId;
+  const output = adapter.createOutput?.(sessionId, emit);
 
   emit({ type: "turn_start", sessionId, agent: agentName, model, firstTurn,
     ...(adapter.readTranscript && { prompt }) });
@@ -166,10 +167,11 @@ export async function runTurn({
         for (const event of adapter.normalize(line)) {
           // First reported id wins; agents repeat it on many events.
           if (!discovered && event.agentSessionId) discovered = event.agentSessionId;
-          emit(event);
+          if (output) output.push(event);
+          else emit(event);
         }
       },
-    });
+    }).finally(() => output?.finish(discovered));
 
     if (exitCode !== 0) {
       emit({

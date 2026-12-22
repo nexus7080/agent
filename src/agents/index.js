@@ -9,6 +9,7 @@
  *   promptOnStdin  boolean  OPTIONAL, passes the prompt and EOF on stdin
  *   sessionEnv(id, stateDir)  string[]  OPTIONAL, enables one worker per agent/workspace
  *   normalize(line)  event[]
+ *   createOutput(sessionId, emit)  OPTIONAL per-run {push(event), finish(agentSessionId)}
  *   listModels()  Promise<[{id, label, contextTokens}]>
  *   listUsage()   Promise<{windows, planType, limitReached, fetchedAt}>  OPTIONAL
  *   readTranscript(id, agentSessionId)  {turns} with normalized events, OPTIONAL read-only snapshot

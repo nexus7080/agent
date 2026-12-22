@@ -402,9 +402,10 @@ Two attachments on one directory need explicit `--name`s, since the default is
 the directory's basename and the second would collide. Each keeps its own
 manifest, so `pull` brings back whatever either agent changed.
 
-**Streamed output.** The agent's `text` events are never truncated — they go
-straight to stdout, so `agent run "x" | jq` sees the full answer. Only the
-stderr chatter is capped: tool-result previews at 120 chars and raw events at
+**Streamed output.** The CLI writes assistant `text` events to stdout. If DSH
+clips a long text block, the server waits for the run to finish to restore
+that block and deliver the remaining events in order. It reports an error if
+recovery fails. The CLI caps stderr tool-result previews at 120 chars and raw events at
 200. `--tool-result-limit N` and `--raw-limit N` change those caps on `run`,
 `chat`, and `go`; `0` (or a negative number) disables that cap.
 

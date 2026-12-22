@@ -146,5 +146,19 @@ async function remember(id) {
   return null;
 }
 
-const operations = { recover, remember, fork };
+// The headless final event covers only the last answer. Look up earlier
+// clipped blocks by native turn and step, never by matching a text prefix.
+async function messages(id, keys) {
+  const wanted = new Set(JSON.parse(keys));
+  const result = {};
+  for (const { type, data } of await readLog(await sessionDirectory(home, id))) {
+    if (type !== "assistant/message") continue;
+    const key = `${data.turn}:${data.step}`;
+    if (!wanted.has(key)) continue;
+    result[key] = data.message.content.filter(block => block.type === "text").map(block => block.text);
+  }
+  return result;
+}
+
+const operations = { recover, remember, fork, messages };
 console.log(JSON.stringify(await operations[action](...args)));
