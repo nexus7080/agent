@@ -202,12 +202,14 @@ function renderSessions() {
     const title = document.createElement("span");
     title.className = "id";
     title.textContent = `${s.status === "busy" ? "●" : "○"} ${s.id.slice(0, 8)}`;
+    if (s.forkedFrom) {
+      title.append($("fork-icon").content.cloneNode(true));
+      title.title = `Forked from ${s.forkedFrom.sessionId}`;
+    }
 
     const sub = document.createElement("span");
     sub.className = "sub";
-    // A shared workspace is the one thing about a session you cannot see from
-    // its own id, and it is the thing that makes two sessions collide on the
-    // lock — so it is called out rather than left to the detail pane.
+    // Independent sessions can share a workspace too.
     const shared = s.volume !== s.id ? ` · ws ${s.volume.slice(0, 8)}` : "";
     sub.textContent = `${s.agent} · ${s.model ?? "no model"}${shared}`;
 
@@ -519,6 +521,17 @@ function renderSessionHeader() {
   const session = selectedSession();
   if (!session) return;
   $("session-title").textContent = session.id;
+  const parentId = session.forkedFrom?.sessionId;
+  $("session-fork").hidden = !parentId;
+  const parent = $("fork-parent");
+  if (parentId && state.sessions.some(s => s.id === parentId)) {
+    parent.href = `#/${parentId}`;
+    parent.textContent = parentId.slice(0, 8);
+  } else {
+    parent.removeAttribute("href");
+    parent.textContent = parentId ? `${parentId.slice(0, 8)} (deleted)` : "";
+  }
+  parent.title = parentId ?? "";
   const shared = session.volume === session.id ? "private workspace" : `workspace ${session.volume.slice(0, 8)} (shared)`;
   $("session-meta").textContent = [
     session.agent,

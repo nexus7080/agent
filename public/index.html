@@ -12,6 +12,15 @@
     <script type="module" src="app.js"></script>
   </head>
   <body>
+    <template id="fork-icon">
+      <svg class="fork-icon" role="img" aria-label="Forked session" width="15" height="15"
+           viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5">
+        <circle cx="3" cy="3" r="1.75" />
+        <circle cx="13" cy="3" r="1.75" />
+        <circle cx="8" cy="13" r="1.75" />
+        <path d="M3 4.75V6Q3 8 5 8H11Q13 8 13 6V4.75M8 8V11.25" />
+      </svg>
+    </template>
     <!-- Shown only when the API answers 401. A deployment running with an empty
          API_TOKEN never sees this. -->
     <section id="login" hidden>
@@ -57,6 +66,7 @@
           <div id="session-head">
             <div>
               <code id="session-title"></code>
+              <div id="session-fork" hidden>Forked from <a id="fork-parent"></a></div>
               <div id="session-meta"></div>
             </div>
             <button id="session-delete" type="button">delete</button>

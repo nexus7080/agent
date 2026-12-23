@@ -181,6 +181,11 @@ li.session .id {
   font-family: ui-monospace, monospace;
 }
 
+.fork-icon {
+  margin-left: 6px;
+  vertical-align: middle;
+}
+
 li.session .sub {
   display: block;
   color: var(--dim);
@@ -215,9 +220,20 @@ li.session .sub {
   min-width: 0;
 }
 
+#session-fork,
 #session-meta {
   color: var(--dim);
   font-size: 11px;
+}
+
+#fork-parent {
+  font-family: ui-monospace, monospace;
+  color: inherit;
+}
+
+#fork-parent[href] {
+  color: var(--fg);
+  text-underline-offset: 2px;
 }
 
 /* --- transcript -------------------------------------------------------- */
