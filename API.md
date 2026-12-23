@@ -205,6 +205,7 @@ Returned by `POST /sessions`, `POST /sessions/:id/forks`, `GET /sessions/:id`, a
 ```json
 {
   "id": "0d8b…-…",
+  "forkedFrom": null,
   "agent": "claude",
   "model": "claude-sonnet-4-5",
   "status": "idle",
@@ -221,6 +222,7 @@ Returned by `POST /sessions`, `POST /sessions/:id/forks`, `GET /sessions/:id`, a
 | Field | Meaning |
 |---|---|
 | `id` | session id; also the container/volume naming key |
+| `forkedFrom` | Immediate parent and fork point, or `null` for independent sessions and older sessions with unknown ancestry. Sharing a workspace alone does not establish a fork. |
 | `agent`, `model` | immutable for the session's life |
 | `status` | `"idle"` or `"busy"`. Busy covers a turn, history read, or fork on this session. A sibling may hold the shared workspace lock while this session shows idle. |
 | `turns` | attempted turns in this server process. Use the turns endpoint to list persisted conversation turns. |
@@ -385,6 +387,25 @@ Send `{"beforeTurnId":"<turn ID from the source session>"}` as JSON. Returns
 before the selected prompt, inherits the source agent and model, and shares
 the current workspace. Send the replacement prompt through the new session's
 `POST /messages` route. The source conversation retains its original history.
+
+The child session includes the immediate parent's server session ID and the
+public turn ID from the parent's `GET /sessions/:id/turns` response. For example,
+the following fields identify a fork created before the selected prompt.
+
+```json
+{
+  "id": "7f4c5375-1a80-4d25-9a14-3adf59b362d0",
+  "forkedFrom": {
+    "sessionId": "0d1a5e54-c83a-46c9-bc0a-f89dd0941c31",
+    "beforeTurnId": "fd7fb0b4a1f3a907815a14cd"
+  }
+}
+```
+
+The server records this field only when creating a fork. Forking a child
+records that child as the next session's parent. The reference survives
+server and container restarts and remains unchanged if the parent is deleted.
+Clients should allow for a parent missing from the session list.
 
 Both routes support OpenCode and DSH and return `501` for other agents.
 A busy workspace returns `409` for forks and the default turn listing. Forking also returns `404` for an unknown turn

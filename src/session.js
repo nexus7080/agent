@@ -91,6 +91,7 @@ export function list() {
 export function publicView(s) {
   return {
     id: s.id,
+    forkedFrom: s.forkedFrom ?? null,
     agent: s.agent,
     // Null only for a session reconciled from a pre-model container, which
     // cannot run a turn — see runTurn().
@@ -143,9 +144,10 @@ export async function create(agentName = config.defaultAgent, model, volumeId = 
   }
 }
 
-function register({ id, agent, model, volumeId, containerId = null, agentSessionId, worker }) {
+function register({ id, agent, model, volumeId, containerId = null, agentSessionId, worker, forkedFrom = null }) {
   const session = {
     id,
+    forkedFrom,
     agent,
     volumeId,
     model,
@@ -357,7 +359,11 @@ export async function forkBefore(id, beforeTurnId) {
     const childId = randomUUID();
     const { agent, model, volumeId } = source;
     try {
-      return await createSharedSession({ id: childId, agent, model, volumeId }, () => adapter.forkBefore(childId, {
+      const child = {
+        id: childId, agent, model, volumeId,
+        forkedFrom: { sessionId: source.id, beforeTurnId },
+      };
+      return await createSharedSession(child, () => adapter.forkBefore(childId, {
         sourceId: id, agentSessionId: source.agentSessionId, ...turn, snapshot,
       }));
     } finally {
@@ -499,7 +505,7 @@ async function releaseProxyQuota(id) {
  */
 export async function reconcile() {
   const found = await sandbox.listManagedSessions();
-  for (const { sessionId, agent, model, volume, running, containerId, shared } of found) {
+  for (const { sessionId, agent, model, volume, running, containerId, shared, forkedFrom = null } of found) {
     if (sessions.has(sessionId)) continue;
     const worker = shared ? workerFor(agent, volume, running ? containerId : null) : undefined;
     if (worker) {
@@ -508,6 +514,7 @@ export async function reconcile() {
     }
     sessions.set(sessionId, {
       id: sessionId,
+      forkedFrom,
       agent,
       // Recovered from the container label, which is the only record that a
       // session was pointed at someone else's workspace. Falls back to its own

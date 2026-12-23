@@ -40,7 +40,7 @@ export function sharedState(id) {
   return agent ? `${config.paths.volumeMount}/.${agent}-sessions/${assertSessionId(id)}` : config.paths.volumeMount;
 }
 
-export async function registerSharedSession({ id, agent, model, volumeId }) {
+export async function registerSharedSession({ id, agent, model, volumeId, forkedFrom }) {
   await docker.createVolume({
     Name: registrationName(agent, assertSessionId(id)),
     Labels: {
@@ -49,6 +49,10 @@ export async function registerSharedSession({ id, agent, model, volumeId }) {
       "agent-sandbox.session": id,
       "agent-sandbox.volume": assertVolumeId(volumeId),
       "agent-sandbox.model": model ?? "",
+      ...(forkedFrom && {
+        "agent-sandbox.fork-parent": forkedFrom.sessionId,
+        "agent-sandbox.fork-before-turn": forkedFrom.beforeTurnId,
+      }),
     },
   });
 }
@@ -614,8 +618,14 @@ export async function listManagedSessions() {
     const agent = Labels?.["agent-sandbox.agent"] ?? "opencode";
     const volume = Labels?.["agent-sandbox.volume"];
     const worker = workers.get(`${agent}:${volume}`);
+    // The child's registration outlives its parent. Never resolve this
+    // reference through a worker, workspace owner, or live session.
+    const parent = Labels?.["agent-sandbox.fork-parent"];
+    const beforeTurnId = Labels?.["agent-sandbox.fork-before-turn"];
     return {
       sessionId: Labels?.["agent-sandbox.session"],
+      forkedFrom: UUID_RE.test(parent) && /^[a-f0-9]{24}$/.test(beforeTurnId)
+        ? { sessionId: parent, beforeTurnId } : null,
       agent,
       model: Labels?.["agent-sandbox.model"] || null,
       volume,
