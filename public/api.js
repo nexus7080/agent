@@ -68,11 +68,12 @@ export function createClient(getToken) {
     },
     getSession: (id) => json("GET", `/sessions/${encodeURIComponent(id)}`),
     /** `volume` points the new session at an existing workspace instead of its own. */
-    createSession: (agent, model, volume) =>
-      json("POST", "/sessions", volume ? { agent, model, volume } : { agent, model }),
+    createSession: (agent, model, volume, profile) =>
+      json("POST", "/sessions", { agent, model, volume: volume || undefined, profile }),
     deleteSession: (id, { force = false } = {}) =>
       json("DELETE", `/sessions/${encodeURIComponent(id)}${force ? "?force=1" : ""}`),
 
+    listProfiles: async () => (await json("GET", "/profiles")).profiles,
     listVolumes: async () => (await json("GET", "/volumes")).volumes,
     createVolume: () => json("POST", "/volumes"),
     deleteVolume: (id) => json("DELETE", `/volumes/${encodeURIComponent(id)}`),

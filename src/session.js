@@ -63,10 +63,10 @@ function touch(s) {
   return s;
 }
 
-function workerFor(agent, volumeId, containerId = null) {
-  const key = `${agent}:${volumeId}`;
+function workerFor(agent, volumeId, profile, containerId = null) {
+  const key = `${agent}:${volumeId}:${profile}`;
   if (!workers.has(key)) {
-    workers.set(key, { key, agent, volumeId, containerId, lastActive: Date.now(), users: new Set(), pending: 0 });
+    workers.set(key, { key, agent, volumeId, profile, containerId, lastActive: Date.now(), users: new Set(), pending: 0 });
   }
   return workers.get(key);
 }
@@ -93,6 +93,7 @@ export function publicView(s) {
     id: s.id,
     forkedFrom: s.forkedFrom ?? null,
     agent: s.agent,
+    profile: s.profile,
     // Null only for a session reconciled from a pre-model container, which
     // cannot run a turn — see runTurn().
     model: s.model ?? null,
@@ -114,14 +115,15 @@ export function publicView(s) {
   };
 }
 
-export async function create(agentName = config.defaultAgent, model, volumeId = null) {
+export async function create(agentName = config.defaultAgent, model, volumeId = null, profile = "default") {
   assertCapacity();
 
-  // All three throw before anything is provisioned: an unknown agent 400s, a
+  // These checks throw before anything is provisioned: an unknown agent 400s, a
   // model that agent does not serve 400s too, and a workspace that does not
   // exist 404s rather than being conjured up empty. Order matters — assertModel
   // needs a valid agent to ask.
   getAdapter(agentName);
+  const image = await sandbox.resolveProfile(profile);
   await assertModel(agentName, model);
   if (volumeId) await volumes.assertExists(volumeId);
 
@@ -134,19 +136,21 @@ export async function create(agentName = config.defaultAgent, model, volumeId = 
   provisioning++;
   try {
     await sandbox.ensureWorkspaceVolume(workspace);
+    const values = { id, agent: agentName, model, volumeId: workspace, profile };
     if (getAdapter(agentName).sessionEnv) {
-      return await createSharedSession({ id, agent: agentName, model, volumeId: workspace });
+      return await createSharedSession(values, image);
     }
-    const containerId = await sandbox.createSandbox(id, agentName, model, workspace);
-    return register({ id, agent: agentName, model, volumeId: workspace, containerId });
+    const containerId = await sandbox.createSandbox(values, image);
+    return register({ ...values, containerId });
   } finally {
     provisioning--;
   }
 }
 
-function register({ id, agent, model, volumeId, containerId = null, agentSessionId, worker, forkedFrom = null }) {
+function register({ id, agent, model, profile, volumeId, containerId = null, agentSessionId, worker, forkedFrom = null }) {
   const session = {
     id,
+    profile,
     forkedFrom,
     agent,
     volumeId,
@@ -164,13 +168,13 @@ function register({ id, agent, model, volumeId, containerId = null, agentSession
   return session;
 }
 
-async function createSharedSession(values, prepare) {
+async function createSharedSession(values, image, prepare) {
   const { id, agent, volumeId } = values;
-  const worker = workerFor(agent, volumeId);
+  const worker = workerFor(agent, volumeId, values.profile);
   worker.pending++;
-  sandbox.bindSharedSession(id, volumeId, getAdapter(worker.agent));
+  sandbox.bindSharedSession(id, volumeId, getAdapter(worker.agent), worker.profile);
   try {
-    await startWorker({ ...values, worker });
+    await startWorker({ ...values, worker }, image);
     const agentSessionId = prepare ? await prepare() : undefined;
     await sandbox.registerSharedSession(values);
     worker.users.add(id);
@@ -192,13 +196,13 @@ async function createSharedSession(values, prepare) {
 async function removeUnusedWorker(worker) {
   if (worker.users.size || worker.pending) return;
   if (!worker.removing) {
-    worker.removing = sandbox.destroySharedWorker(worker.agent, worker.volumeId).finally(() => { worker.removing = null; });
+    worker.removing = sandbox.destroySharedWorker(worker.agent, worker.volumeId, worker.profile).finally(() => { worker.removing = null; });
   }
   await worker.removing;
   if (!worker.users.size && !worker.pending) workers.delete(worker.key);
 }
 
-async function startWorker(s) {
+async function startWorker(s, selectedImage) {
   const { worker, id } = s;
   await worker.removing;
   if (!worker.starting) {
@@ -207,8 +211,9 @@ async function startWorker(s) {
       const state = await sandbox.containerState(id);
       if (state.exists && state.running) worker.containerId = state.id;
       else {
+        const image = selectedImage ?? await sandbox.resolveProfile(s.profile, { existing: true });
         if (state.exists) await sandbox.reapContainer(id);
-        worker.containerId = await sandbox.createSandbox(id, s.agent, s.model, s.volumeId);
+        worker.containerId = await sandbox.createSandbox(s, image);
       }
     })().finally(() => { worker.starting = null; });
   }
@@ -218,9 +223,9 @@ async function startWorker(s) {
 
 async function migrateOpenCode(s) {
   const { id, volumeId } = s;
-  const worker = workerFor(s.agent, volumeId);
+  const worker = workerFor(s.agent, volumeId, s.profile);
   worker.pending++;
-  sandbox.bindSharedSession(id, volumeId, getAdapter(worker.agent));
+  sandbox.bindSharedSession(id, volumeId, getAdapter(worker.agent), worker.profile);
   try {
     await s.reaping;
     await startWorker({ ...s, worker });
@@ -278,8 +283,9 @@ async function startSandbox(s) {
   // container that forgot its workspace would silently rebind to an empty
   // volume of its own, and one that forgot its model would come back
   // unrunnable after the next restart.
+  const image = await sandbox.resolveProfile(s.profile, { existing: true });
   if (state.exists) await sandbox.reapContainer(id);
-  s.containerId = await sandbox.createSandbox(id, s.agent, s.model, s.volumeId);
+  s.containerId = await sandbox.createSandbox(s, image);
   return touch(s);
 }
 
@@ -357,13 +363,14 @@ export async function forkBefore(id, beforeTurnId) {
     assertCapacity();
     provisioning++;
     const childId = randomUUID();
-    const { agent, model, volumeId } = source;
+    const { agent, model, volumeId, profile } = source;
     try {
       const child = {
-        id: childId, agent, model, volumeId,
+        id: childId, agent, model, volumeId, profile,
         forkedFrom: { sessionId: source.id, beforeTurnId },
       };
-      return await createSharedSession(child, () => adapter.forkBefore(childId, {
+      const image = await sandbox.resolveProfile(profile, { existing: true });
+      return await createSharedSession(child, image, () => adapter.forkBefore(childId, {
         sourceId: id, agentSessionId: source.agentSessionId, ...turn, snapshot,
       }));
     } finally {
@@ -471,8 +478,13 @@ export async function destroy(id, { force = false } = {}) {
     if (s.worker) {
       const { worker } = s;
       if (worker.users.size > 1 || worker.pending) {
-        await startWorker(s);
-        await sandbox.removeSharedState(id);
+        try {
+          await startWorker(s);
+          await sandbox.removeSharedState(id);
+        } catch (error) {
+          if (error.status !== 503 || s.profile === "default") throw error;
+          await sandbox.removeOfflineState(id);
+        }
       }
       await sandbox.removeSharedRegistration(id, s.agent);
       worker.users.delete(id);
@@ -505,15 +517,16 @@ async function releaseProxyQuota(id) {
  */
 export async function reconcile() {
   const found = await sandbox.listManagedSessions();
-  for (const { sessionId, agent, model, volume, running, containerId, shared, forkedFrom = null } of found) {
+  for (const { sessionId, agent, model, volume, running, containerId, shared, profile, forkedFrom = null } of found) {
     if (sessions.has(sessionId)) continue;
-    const worker = shared ? workerFor(agent, volume, running ? containerId : null) : undefined;
+    const worker = shared ? workerFor(agent, volume, profile, running ? containerId : null) : undefined;
     if (worker) {
       worker.users.add(sessionId);
-      sandbox.bindSharedSession(sessionId, volume, getAdapter(agent));
+      sandbox.bindSharedSession(sessionId, volume, getAdapter(agent), profile);
     }
     sessions.set(sessionId, {
       id: sessionId,
+      profile,
       forkedFrom,
       agent,
       // Recovered from the container label, which is the only record that a
@@ -545,9 +558,9 @@ export function startReaper() {
       if (s.worker) continue;
       if (s.deleting || s.busy || s.starting || s.reaping || s.lastActive > cutoff || s.containerId === null) continue;
       try {
-        // A stopped OpenCode container retains its registration labels so
+        // A stopped profiled or recoverable container retains its registration labels so
         // history and branches can still be located after an app restart.
-        s.reaping = AGENT_NAMES.includes(s.agent) && getAdapter(s.agent).recoverSessionId
+        s.reaping = s.profile !== "default" || (AGENT_NAMES.includes(s.agent) && getAdapter(s.agent).recoverSessionId)
           ? sandbox.stopContainer(s.id)
           : sandbox.reapContainer(s.id);
         await s.reaping;

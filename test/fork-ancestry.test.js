@@ -4,6 +4,8 @@ import { randomUUID } from "node:crypto";
 import { Readable } from "node:stream";
 import Docker from "dockerode";
 import tar from "tar-stream";
+import { config } from "../src/config.js";
+import { repository } from "../src/profiles.js";
 
 const native = "session-" + randomUUID();
 const forkNative = "session-" + randomUUID();
@@ -24,6 +26,9 @@ function dshArchive(id) {
 // Keep registrations across registry reloads, independent of the worker.
 // Stub the Docker side of each agent's native history and fork operations.
 function mockDocker(t) {
+  t.mock.method(Docker.prototype, "listImages", async () => [{
+    Id: "reader-id", Labels: { "agent-sandbox.profile": "reader" }, RepoTags: [repository(config.sandbox.image) + ":reader"],
+  }]);
   const volumes = new Map();
   t.mock.method(Docker.prototype, "createVolume", async volume => {
     volumes.set(volume.Name, structuredClone(volume));
@@ -36,7 +41,7 @@ function mockDocker(t) {
   t.mock.method(Docker.prototype, "listContainers", async () => []);
   t.mock.method(Docker.prototype, "getContainer", name => ({
     inspect: async () => ({ Id: name, State: { Running: true } }),
-    getArchive: async ({ path }) => dshArchive(path.includes(name.slice(-36)) ? native : forkNative),
+    getArchive: async ({ path }) => dshArchive(path.includes(name.split("-workspace-")[1].slice(0, 36)) ? native : forkNative),
     putArchive: async pack => pack.resume(),
     async exec({ Cmd }) {
       let result = null;
@@ -64,12 +69,13 @@ function mockDocker(t) {
   return volumes;
 }
 
-for (const [agent, model] of [["dsh", "deepseek-flash"], ["opencode", "opencode/test"]]) {
-  test(`${agent} retains immediate fork ancestry through parent deletion and worker loss`, async t => {
+const agents = [["dsh", "deepseek-flash"], ["opencode", "opencode/test"]];
+for (const [agent, model, profile] of agents.flatMap(pair => [[...pair, "default"], [...pair, "reader"]])) {
+  test(`${agent} (${profile}) retains immediate fork ancestry through parent deletion and worker loss`, async t => {
     const volumes = mockDocker(t);
-    const sessions = await import(`../src/session.js?create=${agent}`);
-    const root = await sessions.create(agent, model);
-    const peer = await sessions.create(agent, model, root.id);
+    const sessions = await import(`../src/session.js?create=${agent}-${profile}`);
+    const root = await sessions.create(agent, model, null, profile);
+    const peer = await sessions.create(agent, model, root.id, profile);
     assert.equal(sessions.publicView(root).forkedFrom, null);
     assert.equal(sessions.publicView(peer).forkedFrom, null);
     root.agentSessionId = agent === "dsh" ? native : "ses_original";
@@ -87,7 +93,7 @@ for (const [agent, model] of [["dsh", "deepseek-flash"], ["opencode", "opencode/
     assert.equal(peer.worker, root.worker);
     assert.equal(volumes.size, 5); // one workspace and four registrations
 
-    const restarted = await import(`../src/session.js?beforeDelete=${agent}`);
+    const restarted = await import(`../src/session.js?beforeDelete=${agent}-${profile}`);
     await restarted.reconcile();
     assert.deepEqual(restarted.publicView(restarted.get(child.id)).forkedFrom, fromRoot);
     assert.deepEqual(restarted.publicView(restarted.get(grandchild.id)).forkedFrom, fromChild);
@@ -96,12 +102,13 @@ for (const [agent, model] of [["dsh", "deepseek-flash"], ["opencode", "opencode/
     assert.deepEqual(restarted.publicView(restarted.get(grandchild.id)).forkedFrom, fromChild);
     assert.equal(volumes.size, 4);
 
-    const restored = await import(`../src/session.js?restart=${agent}`);
+    const restored = await import(`../src/session.js?restart=${agent}-${profile}`);
     await restored.reconcile();
     const listed = restored.list();
     assert.equal(listed.length, 3);
     assert.equal(listed.find(s => s.id === peer.id).forkedFrom, null);
     const fork = listed.find(s => s.id === grandchild.id);
+    assert.equal(fork.profile, profile);
     assert.equal(fork.volume, root.id);
     assert.equal(fork.containerRunning, false);
     assert.deepEqual(fork.forkedFrom, fromChild);
@@ -122,5 +129,6 @@ test("legacy and partial registrations have unknown ancestry", async t => {
     } });
   }
   await sessions.reconcile();
+  assert.ok(sessions.list().every(s => s.profile === "default"));
   assert.deepEqual(sessions.list().map(s => s.forkedFrom), [null, null, null]);
 });

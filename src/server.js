@@ -155,15 +155,22 @@ app.get("/agents", async (_req, res) => {
   res.json({ agents, default: config.defaultAgent });
 });
 
+app.get("/profiles", async (_req, res) => {
+  res.set("Cache-Control", "no-store").json({ default: "default", profiles: await sandbox.listProfiles() });
+});
+
 app.post("/sessions", express.json({ limit: "64kb" }), async (req, res) => {
   const agentName = req.body?.agent ?? config.defaultAgent;
+  if (Object.hasOwn(req.body ?? {}, "image")) {
+    return res.status(400).json({ error: "select a sandbox profile by name" });
+  }
   // No fallback. create() 400s on a missing or unserved model.
   //
-  // `volume` is the one optional extra: omit it and the session gets a private
+  // `volume` is optional: omit it and the session gets a private
   // workspace named after itself, which is every session that predates this.
   // Name another session's volume and the two share one set of files, with no
   // copying in either direction and no constraint that they run the same agent.
-  const s = await sessions.create(agentName, req.body?.model, req.body?.volume ?? null);
+  const s = await sessions.create(agentName, req.body?.model, req.body?.volume ?? null, req.body?.profile);
   res.status(201).json(sessions.publicView(s));
 });
 
@@ -180,6 +187,9 @@ app.get("/sessions/:id/turns", async (req, res) => {
 });
 
 app.post("/sessions/:id/forks", express.json({ limit: "64kb" }), async (req, res) => {
+  if (Object.hasOwn(req.body ?? {}, "profile") || Object.hasOwn(req.body ?? {}, "image")) {
+    return res.status(400).json({ error: "forks inherit the parent sandbox profile" });
+  }
   const { beforeTurnId } = req.body ?? {};
   if (typeof beforeTurnId !== "string" || !/^[a-f0-9]{24}$/.test(beforeTurnId)) {
     return res.status(400).json({ error: "body must include a valid beforeTurnId from the session's turn history" });

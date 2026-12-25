@@ -27,6 +27,7 @@ const FLAG_SPEC = {
   "session-id": { type: "string" },
   name: { alias: "n", type: "string" },
   agent: { type: "string" },
+  profile: { type: "string" },
   model: { type: "string" },
   share: { type: "string" },
   before: { type: "string" },
@@ -45,7 +46,7 @@ const HELP = `agent — remote agent-sandbox CLI
 Usage: agent <command> [options]
 
 Commands:
-  attach [dir] [--name N] [--agent A] [--model M] [--share S] [--server URL] [--token T]
+  attach [dir] [--name N] [--agent A] [--model M] [--profile P] [--share S] [--server URL] [--token T]
       Create a session (agent + model chosen from flags, saved defaults, or an
       interactive picker) and register it. With a directory, seed its files
       into the session workspace.
@@ -56,7 +57,7 @@ Commands:
       overwritten and nothing is downloaded until you pull. To adopt an
       existing session's files instead, attach an empty dir and 'agent pull'.
       No --share here: that session's workspace was fixed when it was created.
-  go [dir] [--agent A] [--model M] [--name N] [--session-id <id> | --share S]
+  go [dir] [--agent A] [--model M] [--profile P] [--name N] [--session-id <id> | --share S]
       attach + chat + detach in one ephemeral session — nothing is registered,
       and exiting (Ctrl-C, 'exit', or EOF) does the final pull and deletes it.
       Ctrl-C during a turn interrupts it, then tears down. With --session-id
@@ -87,6 +88,7 @@ Commands:
       is how you look in on a session another client is driving. --no-replay
       skips the history and shows only what happens from now on.
   status                       List attachments and their live sessions.
+  profiles                     List installed sandbox profiles.
   sessions                     List every session on the server, attached or not.
   volumes [new | rm <id>]      List workspaces and the sessions sharing each;
       'new' creates an empty one and prints its id for --share; 'rm' deletes one
@@ -97,6 +99,7 @@ Options:
   -s, --session NAME   target an attachment by name
   --name N             attachment name (default: directory basename, or "empty")
   --agent A, --model M pick agent / model for a new session
+  --profile P          sandbox profile for a new session (default: default)
   --share S            create the session against an existing workspace, named
       by attachment, session id or volume id (attach, go)
   --server URL, --token T   override endpoint / bearer token (also
@@ -361,6 +364,9 @@ async function cmdAttach(argv, rest) {
         `--share only applies when creating a session, and '${name}' already exists (session ${existing.sessionId.slice(0, 8)}); pass --name for a new one`,
       );
     }
+    if (argv.profile && argv.profile !== (existing.profile ?? "default")) {
+      throw new Error("this attachment uses a different profile, pass --name for a new one");
+    }
     if (argv["session-id"] && existing.sessionId !== argv["session-id"]) {
       throw new Error(`attachment '${name}' already exists for session ${existing.sessionId}; pick another name or detach it`);
     }
@@ -376,7 +382,7 @@ async function cmdAttach(argv, rest) {
     } catch (err) {
       if (err.status === 404) {
         console.error(`[attach] session gone, recreating`);
-        session = await client.createSession(existing.agent, existing.model);
+        session = await client.createSession(existing.agent, existing.model, null, existing.profile);
         existing.sessionId = session.id;
       } else throw err;
     }
@@ -386,6 +392,7 @@ async function cmdAttach(argv, rest) {
       existing.manifest = serialize(manifest);
       console.error(`[attach] seeded ${uploaded} file(s)`);
     }
+    existing.profile = session.profile ?? "default";
     existing.lastActive = Date.now();
     saveAtts(atts);
     // The session was just fetched above — pass its status rather than
@@ -412,7 +419,7 @@ async function cmdAttach(argv, rest) {
       defaultModel: conn.defaultModel,
     });
     if (argv.agent || argv.model) rememberConnection({ defaultAgent: argv.agent, defaultModel: argv.model });
-    session = await client.createSession(agent, model, shared);
+    session = await client.createSession(agent, model, shared, argv.profile);
   }
 
   const att = {
@@ -420,6 +427,7 @@ async function cmdAttach(argv, rest) {
     sessionId: session.id,
     agent: session.agent,
     model: session.model,
+    profile: session.profile ?? "default",
     volume: session.volume ?? null,
     dir: dir ? path.resolve(dir) : null,
     manifest: {},
@@ -529,6 +537,7 @@ async function cmdFork(argv, rest) {
     sessionId: child.id,
     agent: child.agent,
     model: child.model,
+    profile: child.profile ?? "default",
     volume: child.volume,
     createdAt: Date.now(),
     lastActive: Date.now(),
@@ -638,7 +647,7 @@ async function cmdGo(argv, rest) {
       defaultModel: conn.defaultModel,
     });
     if (argv.agent || argv.model) rememberConnection({ defaultAgent: argv.agent, defaultModel: argv.model });
-    session = await client.createSession(agent, model, shared);
+    session = await client.createSession(agent, model, shared, argv.profile);
   }
 
   const name = argv.name || (dir ? path.basename(path.resolve(dir)) : "session");
@@ -647,6 +656,7 @@ async function cmdGo(argv, rest) {
     sessionId: session.id,
     agent: session.agent,
     model: session.model,
+    profile: session.profile ?? "default",
     volume: session.volume ?? null,
     dir: dir ? path.resolve(dir) : null,
     manifest: {},
@@ -778,6 +788,11 @@ async function cmdStatus(argv, _rest) {
 }
 
 /** Every session on the server — including ones never created via this CLI. */
+async function cmdProfiles(argv) {
+  const client = createClient(requireServer(resolveConnection(argv)));
+  for (const { name } of await client.listProfiles()) console.log(name);
+}
+
 async function cmdSessions(argv, _rest) {
   const client = createClient(requireServer(resolveConnection({ server: argv.server, token: argv.token })));
   const atts = loadAtts();
@@ -789,14 +804,14 @@ async function cmdSessions(argv, _rest) {
     return;
   }
   console.log(
-    `${"ID".padEnd(10)} ${"AGENT".padEnd(10)} ${"MODEL".padEnd(32)} ${"STATUS".padEnd(6)} ${"TURNS".padEnd(6)} ${"SHARES".padEnd(9)} ATTACHED`,
+    `${"ID".padEnd(10)} ${"AGENT".padEnd(10)} ${"MODEL".padEnd(32)} ${"PROFILE".padEnd(12)} ${"STATUS".padEnd(6)} ${"TURNS".padEnd(6)} ${"SHARES".padEnd(9)} ATTACHED`,
   );
   for (const s of sessions) {
     // Only a workspace that is NOT the session's own is worth a column entry —
     // every session has one, but only a shared id tells you anything.
     const shares = s.volume && s.volume !== s.id ? s.volume.slice(0, 8) : "-";
     console.log(
-      `${String(s.id).slice(0, 8).padEnd(10)} ${String(s.agent).padEnd(10)} ${String(s.model ?? "?").padEnd(32)} ${String(s.status).padEnd(6)} ${String(s.turns).padEnd(6)} ${shares.padEnd(9)} ${bySessionId.get(s.id) ?? "-"}`,
+      `${String(s.id).slice(0, 8).padEnd(10)} ${String(s.agent).padEnd(10)} ${String(s.model ?? "?").padEnd(32)} ${(s.profile ?? "default").padEnd(12)} ${String(s.status).padEnd(6)} ${String(s.turns).padEnd(6)} ${shares.padEnd(9)} ${bySessionId.get(s.id) ?? "-"}`,
     );
   }
   const orphaned = sessions.filter((s) => !bySessionId.has(s.id));
@@ -884,6 +899,9 @@ async function main(argv) {
     return;
   }
   const [cmd, ...cmdRest] = rest;
+  if (Object.hasOwn(opts, "profile") && (!opts.profile || !["attach", "go"].includes(cmd) || opts["session-id"])) {
+    throw new Error("--profile requires a name and applies only to new sessions with attach or go");
+  }
   const handlers = {
     attach: cmdAttach,
     go: cmdGo,
@@ -897,6 +915,7 @@ async function main(argv) {
     tail: cmdTail,
     status: cmdStatus,
     sessions: cmdSessions,
+    profiles: cmdProfiles,
     volumes: cmdVolumes,
     help: () => console.log(HELP),
   };

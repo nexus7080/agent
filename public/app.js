@@ -123,7 +123,7 @@ async function start() {
   $("app").hidden = false;
 
   renderSessions();
-  await Promise.all([refreshAgents(), refreshVolumes()]);
+  await Promise.all([refreshAgents(), refreshVolumes(), refreshProfiles()]);
   selectFromHash();
 
   // boot() can run more than once — a rejected token sends the user back to the
@@ -132,6 +132,7 @@ async function start() {
   started = true;
   setInterval(refreshSessions, SESSION_POLL_MS);
   setInterval(refreshVolumes, SESSION_POLL_MS);
+  setInterval(refreshProfiles, AGENT_POLL_MS);
   setInterval(refreshAgents, AGENT_POLL_MS);
 }
 
@@ -288,13 +289,33 @@ function renderVolumePicker() {
   if (previous && [...select.options].some((o) => o.value === previous)) select.value = previous;
 }
 
+async function refreshProfiles() {
+  const select = $("new-profile");
+  try {
+    const profiles = await api.listProfiles();
+    const previous = select.value;
+    const options = profiles.map(({ name }) => new Option(`profile · ${name}`, name));
+    if (previous && !profiles.some(p => p.name === previous)) {
+      options.push(new Option(`${previous} (unavailable)`, previous));
+    }
+    select.replaceChildren(...options);
+    select.value = previous || "default";
+    select.hidden = options.length <= 1;
+  } catch {
+    // Keep the current selection on transient errors or older servers.
+  }
+}
+
 async function createSession(event) {
   event.preventDefault();
   const button = $("new-create");
   button.disabled = true;
   $("new-error").textContent = "";
   try {
-    const created = await api.createSession($("new-agent").value, $("new-model").value, $("new-volume").value || null);
+    const created = await api.createSession(
+      $("new-agent").value, $("new-model").value,
+      $("new-volume").value || null, $("new-profile").value,
+    );
     await refreshSessions();
     await refreshVolumes();
     select(created.id);
@@ -536,6 +557,7 @@ function renderSessionHeader() {
   $("session-meta").textContent = [
     session.agent,
     session.model ?? "no model recorded",
+    `profile ${session.profile ?? "default"}`,
     session.status,
     `${session.turns} turn(s)`,
     session.containerRunning ? "container up" : "container reaped",

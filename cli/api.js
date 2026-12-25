@@ -60,12 +60,17 @@ export function createClient({ server, token }) {
     },
 
     /** `volume` points the new session at an existing workspace instead of its own. */
-    createSession: async (agent, model, volume = null) => {
+    createSession: async (agent, model, volume = null, profile) => {
       const res = await request("POST", "/sessions", {
         headers: { "content-type": "application/json" },
-        body: JSON.stringify(volume ? { agent, model, volume } : { agent, model }),
+        body: JSON.stringify({ agent, model, volume: volume || undefined, profile }),
       });
       return res.json();
+    },
+
+    listProfiles: async () => {
+      const res = await request("GET", "/profiles");
+      return (await res.json()).profiles;
     },
 
     listVolumes: async () => {

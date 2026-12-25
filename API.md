@@ -91,7 +91,7 @@ a well-formed but unknown one is `404`.
 | `404` | unknown session / volume / workspace path / route |
 | `409` | conflict of state: turn in flight, workspace busy, session has no model, volume still referenced |
 | `429` | `MAX_SESSIONS` reached |
-| `503` | Docker unreachable (`/healthz`), or model listing upstream unreachable so a model cannot be validated |
+| `503` | sandbox image unavailable, Docker unreachable (`/healthz`), or model listing upstream unreachable so a model cannot be validated |
 
 `503` on `POST /sessions` means "your request may be fine, we cannot check" —
 retry it. `400` means the request is wrong — do not retry unchanged.
@@ -104,6 +104,7 @@ retry it. `400` means the request is wrong — do not retry unchanged.
 |---|---|---|---|
 | `GET` | `/healthz` | — | `200` or `503` |
 | `GET` | `/agents` | — | `200` |
+| `GET` | `/profiles` | — | `200` |
 | `POST` | `/sessions` | JSON ≤64 KB | `201` session |
 | `GET` | `/sessions` | — | `200` `{sessions:[…]}` |
 | `GET` | `/sessions/:id` | — | `200` session |
@@ -197,6 +198,20 @@ Listings are cached in-process: models `MODELS_CACHE_TTL_MS` (10 min), usage
 
 ## 6. Sessions and volumes
 
+### `GET /profiles`
+
+Returns the default name and the sandbox profiles available to clients. The
+server checks local Docker images on each request. The response omits image
+references and IDs.
+
+```json
+{ "default": "default", "profiles": [{ "name": "default" }, { "name": "reader" }] }
+```
+
+The configured base image always has the name `default`. Other names appear
+only while the corresponding tagged and labelled image is installed.
+If Docker cannot list images, discovery returns `503`.
+
 ### Session object
 
 Returned by `POST /sessions`, `POST /sessions/:id/forks`, `GET /sessions/:id`, and inside
@@ -206,6 +221,7 @@ Returned by `POST /sessions`, `POST /sessions/:id/forks`, `GET /sessions/:id`, a
 {
   "id": "0d8b…-…",
   "forkedFrom": null,
+  "profile": "default",
   "agent": "claude",
   "model": "claude-sonnet-4-5",
   "status": "idle",
@@ -222,12 +238,13 @@ Returned by `POST /sessions`, `POST /sessions/:id/forks`, `GET /sessions/:id`, a
 | Field | Meaning |
 |---|---|
 | `id` | session id; also the container/volume naming key |
+| `profile` | Immutable sandbox profile name. Sessions created before profile support use `default`. |
 | `forkedFrom` | Immediate parent and fork point, or `null` for independent sessions and older sessions with unknown ancestry. Sharing a workspace alone does not establish a fork. |
 | `agent`, `model` | immutable for the session's life |
 | `status` | `"idle"` or `"busy"`. Busy covers a turn, history read, or fork on this session. A sibling may hold the shared workspace lock while this session shows idle. |
 | `turns` | attempted turns in this server process. Use the turns endpoint to list persisted conversation turns. |
 | `lastActive` | drives the idle reaper |
-| `containerRunning` | whether the session's container is running. OpenCode and DSH sessions report the status of their agent's shared workspace container. The next turn or file call can restart an idle container. |
+| `containerRunning` | whether the session's container is running. OpenCode and DSH sessions report the status of the worker for their agent, workspace and profile. The next turn or file call can restart an idle container. |
 | `agentSessionId` | the agent CLI's own conversation id. Equals `id` for `claude`; `null` until turn 1 completes for `opencode`/`codex`, then discovered from the stream |
 | `capabilities.fork` | whether this session's agent supports history and forks |
 | `capabilities.transcript` | whether the turns endpoint supports `?include=events` and live `turn_start` includes the prompt |
@@ -242,21 +259,23 @@ refused with `409`. Delete and recreate it.
 Request (`application/json`, ≤64 KB):
 
 ```json
-{ "agent": "claude", "model": "claude-sonnet-4-5", "volume": "<volume-id>" }
+{ "agent": "claude", "model": "claude-sonnet-4-5", "volume": "<volume-id>", "profile": "reader" }
 ```
 
 - `agent` — optional, defaults to `GET /agents` → `default`.
 - `model` — **required**. No default exists. Must be an id `GET /agents` lists
   for that agent.
+- `profile` — optional. Omit for `default` or pass a name from `GET /profiles`.
+  Names match `^[a-z][a-z0-9_-]{0,62}$`. Image references are rejected.
 - `volume` — optional. An existing workspace id (a standalone volume, or another
   session's `volume`). Omit for a private workspace named after the new session.
 
-Responds `201` with the session object. Validation happens in this order, all
-before anything is provisioned:
+Responds `201` with the session object. The server validates these inputs before provisioning.
 
 | Failure | Status | Message shape |
 |---|---|---|
 | unknown `agent` | `400` | `unknown agent 'x'; expected one of: claude, opencode, codex, echo, dsh` |
+| invalid or unknown `profile`, or an `image` field | `400` | invalid name, unknown profile, or instruction to select a profile |
 | `model` missing/not a string | `400` | `body must include a 'model' string; GET /agents lists them` |
 | model listing upstream down | `503` | `cannot verify models for 'claude': …` |
 | `model` not served by that agent | `400` | `unknown model 'x' for agent 'claude'; GET /agents lists the N it serves` |
@@ -264,9 +283,17 @@ before anything is provisioned:
 | `volume` unknown | `404` | `unknown volume 'x'; GET /volumes lists them` |
 | registry full | `429` | `session limit reached (20)` |
 
-OpenCode and DSH sessions use one container per agent and workspace. Each
-session has its own conversation directory. Other agents provision a container
-per session.
+OpenCode and DSH sessions use one container per combination of agent, workspace
+and profile. Each session has its own conversation directory. Other agents
+provision a container per session. Different profiles can share a workspace
+and its turn lock.
+
+A running container keeps its image until recreation. If a profile disappears,
+existing sessions retain their name. Operations that require recreating the
+container or forking return `503` until the profile is restored. A new session
+request for that name returns `400`. Listing and deletion remain available.
+To delete a conversation from an offline shared worker with a missing profile,
+the server uses the base image to clean only its state directory.
 
 ### `DELETE /sessions/:id[?force=1]`
 
@@ -384,9 +411,11 @@ injected context, raw model streams, and internal tool metadata are omitted.
 
 Send `{"beforeTurnId":"<turn ID from the source session>"}` as JSON. Returns
 `201` with the new session and a `Location` header. The fork contains the history
-before the selected prompt, inherits the source agent and model, and shares
+before the selected prompt, inherits the source agent, model and profile, and shares
 the current workspace. Send the replacement prompt through the new session's
 `POST /messages` route. The source conversation retains its original history.
+
+Passing `profile` or `image` to the fork endpoint returns `400`.
 
 The child session includes the immediate parent's server session ID and the
 public turn ID from the parent's `GET /sessions/:id/turns` response. For example,

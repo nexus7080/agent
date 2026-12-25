@@ -89,7 +89,7 @@ sudo docker run --rm --runtime=kata alpine uname -r  # must print something else
 ```bash
 cp .env.example .env
 $EDITOR .env                # set API_TOKEN and PROXY_ADMIN_TOKEN
-docker build -t agent-sandbox:latest ./sandbox
+./bin/build-sandboxes.sh default   # omit default to also build all profiles
 docker compose up -d --build
 ```
 
@@ -191,7 +191,46 @@ Create a session with `agent: "dsh"` and `model: "deepseek-flash"`, or use
 DeepSeek Harness `0.2.2-rc.5`. The adapter turns off session-log upload and
 telemetry and uses the container as the shell execution boundary. DSH
 conversations use separate Harness homes and share one DSH container per
-workspace.
+workspace and profile.
+
+## Sandbox profiles
+
+Existing sessions and clients that omit `profile` use `default`, the generic
+`SANDBOX_IMAGE` (normally `agent-sandbox:latest`). To add PDF and EPUB tools
+on a server with the base image already built, run this from the checkout.
+
+```bash
+./bin/build-sandboxes.sh reader
+```
+
+The reader image adds Poppler utilities such as `pdftotext`, Pandoc and
+`unzip`. Once the server supports profiles, building it makes it available
+without restarting the server. Select it in the web form or use the CLI.
+
+```bash
+agent profiles
+agent attach --name books --agent dsh --model deepseek-flash --profile reader
+```
+
+To add another profile, copy `sandbox/profiles/reader/Dockerfile` into
+`sandbox/profiles/<name>/Dockerfile`. Keep `FROM ${BASE_IMAGE}`, change the
+`agent-sandbox.profile` label to match the directory name, install the tools,
+and restore `USER agent`. Use lowercase names matching `^[a-z][a-z0-9_-]{0,62}$`.
+The name `default` and the base image tag are reserved. Run
+`./bin/build-sandboxes.sh` to build the base followed by every profile.
+Rebuild derived images after updating the base to include its changes.
+
+The server discovers local images by **both** label and tag. For example,
+`reader` requires `agent-sandbox.profile=reader` and `agent-sandbox:reader`
+in the default setup. A custom `SANDBOX_IMAGE` changes the repository prefix.
+Only trusted operators should install images in this repository. Discovery
+checks the tag and label, and relies on the operator for image contents and
+base image inheritance. Session requests never pull images.
+
+A session keeps its profile, and forks inherit it. Rebuilding an image takes
+effect when a container is created or recreated. Removing the profile tag
+prevents new sessions and can block existing sessions when their container
+needs recreation. Rebuild the profile to restore access.
 
 ## API
 
@@ -199,8 +238,9 @@ All routes require `Authorization: Bearer $API_TOKEN` except `/healthz`.
 
 | Method | Path | Notes |
 |---|---|---|
+| `GET` | `/profiles` | available sandbox profile names and the default |
 | `GET` | `/agents` | each adapter with the models it serves and the quota left on its subscription, + the default agent. A per-agent `error` replaces its list if that source is unreachable; `usageError` does the same for quota, independently |
-| `POST` | `/sessions` | `{"agent":"dsh", "model":"deepseek-flash"}` is one example. Omit `agent` to use the configured default. Include `volume` to share an existing workspace. Returns `{id, agent, model, volume, …}`. |
+| `POST` | `/sessions` | `{"agent":"dsh", "model":"deepseek-flash"}` is one example. Omit `agent` to use the configured default. Include `volume` to share an existing workspace. Select an installed sandbox with `profile`. Returns `{id, agent, model, volume, profile, …}`. |
 | `GET` | `/sessions` · `/sessions/:id` | list / status |
 | `GET` | `/sessions/:id/turns` | list conversation turns as `{turns: [{id, prompt, createdAt, status}]}`. For DSH, `?include=events` adds saved output to each turn |
 | `POST` | `/sessions/:id/forks` | `{"beforeTurnId":"…"}` → `201` with a new session that inherits the conversation before that turn |
@@ -264,7 +304,11 @@ using it can be deleted and new ones created against the same files. One
 derived from session A belongs to A — it survives A's deletion while others
 still reference it, but it is A that brought it into being.
 
-**Each sandbox gets two volumes, and only one of them is shareable.**
+**Workspace and agent state.** OpenCode and DSH share a worker and its state
+volume for each combination of agent, workspace and profile. Each conversation
+has its own directory on that volume. Different profiles use separate workers
+and can still mount the same workspace. For agents with a dedicated container
+per session the mounts look like this.
 
 ```
 /work              sess-<session-id>   private. CLAUDE_CONFIG_DIR, CODEX_HOME,
@@ -324,7 +368,8 @@ npm link              # or, for an `agent` command on PATH
 ### Commands
 
 ```
-agent attach [dir] [--name N] [--agent A] [--model M] [--share S] [--server URL] [--token T]
+agent profiles    List installed sandbox profiles.
+agent attach [dir] [--name N] [--agent A] [--model M] [--profile P] [--share S] [--server URL] [--token T]
     Create a session (agent + model chosen from flags, saved defaults, or an
     interactive picker) and register it. With a directory, seed its files into
     the session workspace. Re-running it with the same name resumes.
@@ -335,7 +380,7 @@ agent attach [dir] --share <name|session|volume>   The line above with --share
     spelled out: create a session against an EXISTING workspace, so two
     conversations share one set of files. A [dir] is pulled rather than seeded —
     the workspace already holds the files.
-agent go [dir] [--agent A] [--model M] [--name N] [--session-id <id> | --share S]
+agent go [dir] [--agent A] [--model M] [--profile P] [--name N] [--session-id <id> | --share S]
     attach + chat + detach in one ephemeral session — nothing is registered, and
     exiting (Ctrl-C, 'exit', or EOF) does the final pull and deletes the session.
     Ctrl-C during a turn interrupts it, then tears down.

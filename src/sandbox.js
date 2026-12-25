@@ -1,12 +1,9 @@
 /**
  * Sandbox layer — everything that touches Docker.
  *
- * One container + one named volume per session, nothing shared. Session
- * separation is a Docker-level boundary, not an application-level one.
- *
- * SECURITY: every value that reaches Docker is either a constant or derived
- * from a validated UUID. Commands are always argv arrays, never shell strings,
- * so a prompt can never become a command.
+ * Shared workers are scoped to agent, workspace and sandbox profile.
+ * Docker names use validated IDs and profile names. Only server configuration
+ * and locally discovered images supply Docker image references.
  */
 
 import Docker from "dockerode";
@@ -16,19 +13,50 @@ import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { PassThrough } from "node:stream";
 import { config, naming } from "./config.js";
+import { profileLabel, installedProfiles, assertProfileName, storedProfile } from "./profiles.js";
 
 const docker = new Docker({ socketPath: config.dockerSocket });
 const sharedSessions = new Map();
 
-const workerName = (agent, id) => `${agent}-workspace-${id}`;
-const workerVolume = (agent, id) => `${agent}-state-${id}`;
+// Keep pre-profile worker and state names for the default environment.
+const suffix = profile => profile === "default" ? "" : `-${profile}`;
+const workerName = (agent, id, profile) => `${agent}-workspace-${id}${suffix(profile)}`;
+const workerVolume = (agent, id, profile) => `${agent}-state-${id}${suffix(profile)}`;
 const registrationName = (agent, id) => `${agent}-session-${id}`;
 const workerLabel = (agent) => `agent-sandbox.${agent}-worker`;
 const registrationLabel = "agent-sandbox.opencode-registration"; // Keep existing registrations discoverable.
 const sharedProcess = readFileSync(new URL("./shared-process.mjs", import.meta.url), "utf8");
 
-export function bindSharedSession(id, workspaceId, adapter) {
-  sharedSessions.set(assertSessionId(id), { workspaceId: assertVolumeId(workspaceId), adapter });
+async function discoverProfiles() {
+  const filters = JSON.stringify({ label: [profileLabel] });
+  try {
+    return installedProfiles(await docker.listImages({ filters }));
+  } catch (cause) {
+    throw Object.assign(new Error("could not list local sandbox profiles", { cause }), { status: 503 });
+  }
+}
+
+export async function listProfiles() {
+  const profiles = await discoverProfiles();
+  const names = [...profiles.keys()].filter(name => name !== "default").sort();
+  return ["default", ...names].map(name => ({ name }));
+}
+
+export async function resolveProfile(profile, { existing = false } = {}) {
+  assertProfileName(profile);
+  if (profile === "default") return config.sandbox.image;
+  const image = (await discoverProfiles()).get(profile);
+  if (!image) {
+    throw Object.assign(new Error(existing
+      ? `sandbox profile '${profile}' is no longer installed`
+      : `unknown sandbox profile '${profile}'; GET /profiles lists installed profiles`),
+    { status: existing ? 503 : 400 });
+  }
+  return image;
+}
+
+export function bindSharedSession(id, workspaceId, adapter, profile = "default") {
+  sharedSessions.set(assertSessionId(id), { workspaceId: assertVolumeId(workspaceId), adapter, profile });
 }
 
 export function unbindSharedSession(id) {
@@ -40,7 +68,7 @@ export function sharedState(id) {
   return agent ? `${config.paths.volumeMount}/.${agent}-sessions/${assertSessionId(id)}` : config.paths.volumeMount;
 }
 
-export async function registerSharedSession({ id, agent, model, volumeId, forkedFrom }) {
+export async function registerSharedSession({ id, agent, model, volumeId, forkedFrom, profile = "default" }) {
   await docker.createVolume({
     Name: registrationName(agent, assertSessionId(id)),
     Labels: {
@@ -49,6 +77,7 @@ export async function registerSharedSession({ id, agent, model, volumeId, forked
       "agent-sandbox.session": id,
       "agent-sandbox.volume": assertVolumeId(volumeId),
       "agent-sandbox.model": model ?? "",
+      [profileLabel]: profile,
       ...(forkedFrom && {
         "agent-sandbox.fork-parent": forkedFrom.sessionId,
         "agent-sandbox.fork-before-turn": forkedFrom.beforeTurnId,
@@ -135,7 +164,7 @@ export function resolveWorkspacePath(relative = ".") {
  * is the unshared case; passing another session's volume id is what makes two
  * conversations see one set of files.
  */
-export async function createSandbox(sessionId, agentName = config.defaultAgent, model, volumeId = sessionId) {
+export async function createSandbox({ id: sessionId, agent: agentName, model, volumeId, profile }, image) {
   assertSessionId(sessionId);
   assertVolumeId(volumeId);
   const { getAdapter } = await import("./agents/index.js");
@@ -143,8 +172,8 @@ export async function createSandbox(sessionId, agentName = config.defaultAgent, 
   const shared = sharedSessions.has(sessionId);
 
   const container = await docker.createContainer({
-    name: shared ? workerName(agentName, volumeId) : naming.container(sessionId),
-    Image: config.sandbox.image,
+    name: shared ? workerName(agentName, volumeId, profile) : naming.container(sessionId),
+    Image: image,
     // The model is a label for the same reason the agent is: reconcile()
     // rebuilds the registry from Docker after a restart, and with no default
     // model to fall back on, a session whose model was only ever in memory
@@ -153,6 +182,7 @@ export async function createSandbox(sessionId, agentName = config.defaultAgent, 
       ...(shared ? { "agent-sandbox.managed": "true", [workerLabel(agentName)]: volumeId } : naming.labels(sessionId)),
       "agent-sandbox.agent": agentName,
       "agent-sandbox.model": model ?? "",
+      [profileLabel]: profile,
       // Which workspace this session is looking at. Recovered by reconcile()
       // for the same reason as the model: a session that came back bound to
       // its own empty volume instead of the shared one it was created with
@@ -169,7 +199,7 @@ export async function createSandbox(sessionId, agentName = config.defaultAgent, 
       NetworkMode: config.sandbox.network,
       // ------------------------------------
       Binds: shared ? [
-        `${workerVolume(agentName, volumeId)}:${config.paths.volumeMount}`,
+        `${workerVolume(agentName, volumeId, profile)}:${config.paths.volumeMount}`,
         `${naming.workspaceVolume(volumeId)}:${config.paths.workspace}`,
       ] : volumeBinds(sessionId, volumeId),
       Memory: config.sandbox.memoryMb * 1024 * 1024,
@@ -188,6 +218,11 @@ export async function createSandbox(sessionId, agentName = config.defaultAgent, 
       },
       RestartPolicy: { Name: "no" },
     },
+  }).catch(error => {
+    if (error.statusCode === 404 && /no such image/i.test(error.message)) {
+      throw Object.assign(new Error(`image unavailable for sandbox profile '${profile}'`), { status: 503 });
+    }
+    throw error;
   });
 
   await container.start();
@@ -262,7 +297,10 @@ export async function writeSandboxFile(sessionId, absPath, content) {
 export async function getContainer(sessionId) {
   assertSessionId(sessionId);
   const shared = sharedSessions.get(sessionId);
-  return docker.getContainer(shared ? workerName(shared.adapter.name, shared.workspaceId) : naming.container(sessionId));
+  const name = shared
+    ? workerName(shared.adapter.name, shared.workspaceId, shared.profile)
+    : naming.container(sessionId);
+  return docker.getContainer(name);
 }
 
 export async function migrateOpenCodeState(id) {
@@ -362,10 +400,40 @@ export async function removeSharedState(id) {
   if (exitCode !== 0) throw new Error("could not remove session state");
 }
 
-export async function destroySharedWorker(agent, workspaceId) {
+// A removed profile must not prevent deleting one conversation while other
+// registrations still need the state volume. Run only rm from the trusted
+// base image, with no workspace, network, agent environment or session worker.
+export async function removeOfflineState(id) {
+  const { adapter, workspaceId, profile } = sharedSessions.get(id);
+  const volume = workerVolume(adapter.name, workspaceId, profile);
+  const cleanup = await docker.createContainer({
+    Image: config.sandbox.image,
+    Entrypoint: ["/bin/rm"],
+    Cmd: ["-rf", "--", sharedState(id)],
+    WorkingDir: "/",
+    User: config.sandbox.user,
+    HostConfig: {
+      Runtime: config.sandbox.runtime,
+      Binds: [`${volume}:${config.paths.volumeMount}`],
+      NetworkMode: "none",
+      ReadonlyRootfs: true,
+      CapDrop: ["ALL"],
+      SecurityOpt: ["no-new-privileges"],
+    },
+  });
+  try {
+    await cleanup.start();
+    const { StatusCode } = await cleanup.wait();
+    if (StatusCode !== 0) throw new Error("could not remove offline session state");
+  } finally {
+    await removeContainer(cleanup);
+  }
+}
+
+export async function destroySharedWorker(agent, workspaceId, profile) {
   assertVolumeId(workspaceId);
-  await removeContainer(docker.getContainer(workerName(agent, workspaceId)));
-  await removeVolume(workerVolume(agent, workspaceId));
+  await removeContainer(docker.getContainer(workerName(agent, workspaceId, profile)));
+  await removeVolume(workerVolume(agent, workspaceId, profile));
 }
 
 /**
@@ -612,18 +680,21 @@ export async function listManagedSessions() {
   for (const container of containers) {
     const agent = container.Labels?.["agent-sandbox.agent"];
     const volume = container.Labels?.[workerLabel(agent)];
-    if (volume) workers.set(`${agent}:${volume}`, container);
+    const profile = storedProfile(container.Labels);
+    if (volume && profile) workers.set(workerName(agent, volume, profile), container);
   }
   const shared = (registrations.Volumes ?? []).map(({ Labels }) => {
     const agent = Labels?.["agent-sandbox.agent"] ?? "opencode";
     const volume = Labels?.["agent-sandbox.volume"];
-    const worker = workers.get(`${agent}:${volume}`);
+    const profile = storedProfile(Labels);
+    const worker = workers.get(workerName(agent, volume, profile));
     // The child's registration outlives its parent. Never resolve this
     // reference through a worker, workspace owner, or live session.
     const parent = Labels?.["agent-sandbox.fork-parent"];
     const beforeTurnId = Labels?.["agent-sandbox.fork-before-turn"];
     return {
       sessionId: Labels?.["agent-sandbox.session"],
+      profile,
       forkedFrom: UUID_RE.test(parent) && /^[a-f0-9]{24}$/.test(beforeTurnId)
         ? { sessionId: parent, beforeTurnId } : null,
       agent,
@@ -633,11 +704,12 @@ export async function listManagedSessions() {
       containerId: worker?.Id,
       shared: true,
     };
-  }).filter(s => UUID_RE.test(s.sessionId) && UUID_RE.test(s.volume));
+  }).filter(s => s.profile && UUID_RE.test(s.sessionId) && UUID_RE.test(s.volume));
   const registeredIds = new Set(shared.map(s => s.sessionId));
   const legacy = containers
     .map((c) => ({
       sessionId: c.Labels?.["agent-sandbox.session"],
+      profile: storedProfile(c.Labels),
       agent: c.Labels?.["agent-sandbox.agent"] ?? config.defaultAgent,
       // No fallback: a container from before this label existed yields null,
       // and the session is reconciled as unusable rather than silently
@@ -650,6 +722,6 @@ export async function listManagedSessions() {
       running: c.State === "running",
       containerId: c.Id,
     }))
-    .filter((c) => c.sessionId && UUID_RE.test(c.sessionId) && !registeredIds.has(c.sessionId));
+    .filter((c) => c.profile && c.sessionId && UUID_RE.test(c.sessionId) && !registeredIds.has(c.sessionId));
   return [...shared, ...legacy];
 }
