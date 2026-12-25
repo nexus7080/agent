@@ -203,8 +203,11 @@ on a server with the base image already built, run this from the checkout.
 ./bin/build-sandboxes.sh reader
 ```
 
-The reader image adds Poppler utilities such as `pdftotext`, Pandoc and
-`unzip`. Once the server supports profiles, building it makes it available
+The reader image includes Python, Poppler, PyMuPDF, pypdf, qpdf, Pandoc,
+EbookLib, HTML and XML parsers, ImageMagick, Pillow and fonts. The
+build checks the commands and Python imports as the sandbox user.
+
+Once the server supports profiles, building the image makes it available
 without restarting the server. Select it in the web form or use the CLI.
 
 ```bash
@@ -212,8 +215,8 @@ agent profiles
 agent attach --name books --agent dsh --model deepseek-flash --profile reader
 ```
 
-To add another profile, copy `sandbox/profiles/reader/Dockerfile` into
-`sandbox/profiles/<name>/Dockerfile`. Keep `FROM ${BASE_IMAGE}`, change the
+To add another profile, copy `sandbox/profiles/reader/` to
+`sandbox/profiles/<name>/` and adapt the build checks. Keep `FROM ${BASE_IMAGE}`, change the
 `agent-sandbox.profile` label to match the directory name, install the tools,
 and restore `USER agent`. Use lowercase names matching `^[a-z][a-z0-9_-]{0,62}$`.
 The name `default` and the base image tag are reserved. Run
