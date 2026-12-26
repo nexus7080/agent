@@ -41,6 +41,7 @@ function mockDocker(t) {
   t.mock.method(Docker.prototype, "listContainers", async () => []);
   t.mock.method(Docker.prototype, "getContainer", name => ({
     inspect: async () => ({ Id: name, State: { Running: true } }),
+    remove: async () => {},
     getArchive: async ({ path }) => dshArchive(path.includes(name.split("-workspace-")[1].slice(0, 36)) ? native : forkNative),
     putArchive: async pack => pack.resume(),
     async exec({ Cmd }) {
@@ -74,8 +75,19 @@ for (const [agent, model, profile] of agents.flatMap(pair => [[...pair, "default
   test(`${agent} (${profile}) retains immediate fork ancestry through parent deletion and worker loss`, async t => {
     const volumes = mockDocker(t);
     const sessions = await import(`../src/session.js?create=${agent}-${profile}`);
-    const root = await sessions.create(agent, model, null, profile);
-    const peer = await sessions.create(agent, model, root.id, profile);
+    const mounts = profile === "reader"
+      ? [{ path: "library", volume: randomUUID(), readOnly: false, lock: false }] : [];
+    for (const { volume } of mounts) {
+      volumes.set("ws-" + volume, { Name: "ws-" + volume,
+        Labels: { "agent-sandbox.managed": "true", "agent-sandbox.volume": volume } });
+    }
+    const root = await sessions.create(agent, model, null, profile, mounts);
+    const peer = await sessions.create(agent, model, root.id, profile, mounts.map(m => ({ ...m, lock: true })));
+    if (mounts.length) {
+      const other = await sessions.create(agent, model, root.id, profile);
+      assert.notEqual(other.worker, root.worker);
+      await sessions.destroy(other.id);
+    }
     assert.equal(sessions.publicView(root).forkedFrom, null);
     assert.equal(sessions.publicView(peer).forkedFrom, null);
     root.agentSessionId = agent === "dsh" ? native : "ses_original";
@@ -91,7 +103,7 @@ for (const [agent, model, profile] of agents.flatMap(pair => [[...pair, "default
     assert.deepEqual(sessions.publicView(grandchild).forkedFrom, fromChild);
     assert.equal(grandchild.worker, root.worker);
     assert.equal(peer.worker, root.worker);
-    assert.equal(volumes.size, 5); // one workspace and four registrations
+    assert.equal(volumes.size, 5 + mounts.length); // one workspace and four registrations
 
     const restarted = await import(`../src/session.js?beforeDelete=${agent}-${profile}`);
     await restarted.reconcile();
@@ -100,7 +112,7 @@ for (const [agent, model, profile] of agents.flatMap(pair => [[...pair, "default
 
     await restarted.destroy(child.id);
     assert.deepEqual(restarted.publicView(restarted.get(grandchild.id)).forkedFrom, fromChild);
-    assert.equal(volumes.size, 4);
+    assert.equal(volumes.size, 4 + mounts.length);
 
     const restored = await import(`../src/session.js?restart=${agent}-${profile}`);
     await restored.reconcile();
@@ -109,6 +121,9 @@ for (const [agent, model, profile] of agents.flatMap(pair => [[...pair, "default
     assert.equal(listed.find(s => s.id === peer.id).forkedFrom, null);
     const fork = listed.find(s => s.id === grandchild.id);
     assert.equal(fork.profile, profile);
+    assert.deepEqual(fork.mounts, mounts);
+    assert.deepEqual(restored.get(peer.id).mounts, mounts.map(m => ({ ...m, lock: true })));
+    assert.equal(restored.get(peer.id).worker, restored.get(fork.id).worker);
     assert.equal(fork.volume, root.id);
     assert.equal(fork.containerRunning, false);
     assert.deepEqual(fork.forkedFrom, fromChild);

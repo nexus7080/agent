@@ -12,6 +12,10 @@
  */
 
 import { fileURLToPath } from "node:url";
+import path from "node:path/posix";
+import { buffer, text } from "node:stream/consumers";
+import { pipeline } from "node:stream/promises";
+import { relativePath, uploadPayload, fileOutput } from "./files.js";
 import express from "express";
 import { config } from "./config.js";
 import * as sandbox from "./sandbox.js";
@@ -170,7 +174,7 @@ app.post("/sessions", express.json({ limit: "64kb" }), async (req, res) => {
   // workspace named after itself, which is every session that predates this.
   // Name another session's volume and the two share one set of files, with no
   // copying in either direction and no constraint that they run the same agent.
-  const s = await sessions.create(agentName, req.body?.model, req.body?.volume ?? null, req.body?.profile);
+  const s = await sessions.create(agentName, req.body?.model, req.body?.volume ?? null, req.body?.profile, req.body?.mounts);
   res.status(201).json(sessions.publicView(s));
 });
 
@@ -189,6 +193,9 @@ app.get("/sessions/:id/turns", async (req, res) => {
 app.post("/sessions/:id/forks", express.json({ limit: "64kb" }), async (req, res) => {
   if (Object.hasOwn(req.body ?? {}, "profile") || Object.hasOwn(req.body ?? {}, "image")) {
     return res.status(400).json({ error: "forks inherit the parent sandbox profile" });
+  }
+  if (Object.hasOwn(req.body ?? {}, "mounts") || Object.hasOwn(req.body ?? {}, "volume")) {
+    return res.status(400).json({ error: "forks inherit the parent workspace and mounts" });
   }
   const { beforeTurnId } = req.body ?? {};
   if (typeof beforeTurnId !== "string" || !/^[a-f0-9]{24}$/.test(beforeTurnId)) {
@@ -234,59 +241,50 @@ app.delete("/volumes/:id", async (req, res) => {
 // Files
 // ---------------------------------------------------------------------------
 
-// Upload. Raw bytes by default; a tar archive with ?tar=1.
 app.put(
   "/sessions/:id/files",
   express.raw({ type: "*/*", limit: config.limits.maxUploadBytes }),
   async (req, res) => {
     const { id } = req.params;
-    await sessions.ensureRunning(id);
-
-    const relPath = req.query.path;
-    if (!relPath) return res.status(400).json({ error: "path query parameter is required" });
-
-    if (req.query.tar === "1") {
-      await sandbox.putArchive(id, String(relPath), req.body);
-      return res.status(204).end();
-    }
-
-    if (!Buffer.isBuffer(req.body) || req.body.length === 0) {
-      return res.status(400).json({ error: "empty request body" });
-    }
-    await sandbox.putFile(id, String(relPath), req.body);
-    res.status(204).end();
+    await sessions.withFile(id, req.query.mount, true, async root => {
+      if (!req.query.path) return res.status(400).json({ error: "path query parameter is required" });
+      const { relative, input } = await uploadPayload(relativePath(req.query.path), req.body, req.query.tar === "1");
+      await sessions.ensureRunning(id);
+      await buffer(fileOutput(await sandbox.getContainer(id), "put", root, relative, input));
+      res.status(204).end();
+    });
   },
 );
 
-// Download. A file comes back raw; a directory comes back as a tar stream.
 app.get("/sessions/:id/files", async (req, res) => {
   const { id } = req.params;
-  await sessions.ensureRunning(id);
-
-  const relPath = String(req.query.path ?? ".");
-
-  if (req.query.tar === "1") {
-    const stream = await sandbox.getArchive(id, relPath);
-    res.setHeader("content-type", "application/x-tar");
-    return stream.pipe(res);
-  }
-
-  const file = await sandbox.getFile(id, relPath);
-  if (!file) {
-    return res.status(400).json({ error: "path is a directory; retry with tar=1 to download it" });
-  }
-  res.setHeader("content-type", "application/octet-stream");
-  res.setHeader("content-disposition", contentDisposition(file.name));
-  res.send(file.buffer);
+  await sessions.withFile(id, req.query.mount, false, async root => {
+    const relative = relativePath(req.query.path ?? ".");
+    const archive = req.query.tar === "1";
+    await sessions.ensureRunning(id);
+    const output = fileOutput(await sandbox.getContainer(id), archive ? "tar" : "get", root, relative);
+    // Resolve errors such as 404 before committing the response headers.
+    const first = await output.next();
+    res.setHeader("content-type", archive ? "application/x-tar" : "application/octet-stream");
+    if (!archive) res.setHeader("content-disposition", contentDisposition(path.basename(relative)));
+    await pipeline(async function* () {
+      try {
+        if (!first.done) yield first.value;
+        yield* output;
+      } finally { await output.return(); }
+    }, res);
+  });
 });
 
 app.get("/sessions/:id/ls", async (req, res) => {
   const { id } = req.params;
-  await sessions.ensureRunning(id);
-  const abs = sandbox.resolveWorkspacePath(String(req.query.path ?? "."));
-  const { exitCode, stdout, stderr } = await sandbox.execCapture(id, ["ls", "-la", abs]);
-  if (exitCode !== 0) return res.status(404).json({ error: stderr.trim() || "path not found" });
-  res.json({ path: abs, entries: stdout });
+  await sessions.withFile(id, req.query.mount, false, async root => {
+    const relative = relativePath(req.query.path ?? ".");
+    await sessions.ensureRunning(id);
+    const listing = await text(fileOutput(await sandbox.getContainer(id), "ls", root, relative));
+    const entries = listing.split("\n").map(line => line.trim()).filter(Boolean);
+    res.json({ path: path.join(root, relative), entries });
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -301,9 +299,8 @@ app.post("/sessions/:id/messages", express.json({ limit: "4mb" }), async (req, r
   }
 
   // Acquire the lock BEFORE opening the SSE stream, so a 409 is a clean JSON
-  // response rather than an error event on a half-open stream. Both cases go
-  // through this check: this session already running a turn, and a SIBLING
-  // running one in the workspace they share.
+  // response. A turn can conflict with another turn or a file transfer on
+  // any locked volume.
   const session = sessions.get(id);
   if (session.busy || sessions.lockHolder(session)) {
     return res.status(409).json({ error: sessions.turnConflict(session).message });

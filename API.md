@@ -16,8 +16,8 @@ codex) inside per-session Docker sandboxes and exposes them over REST + SSE.
 Model of the world, in dependency order:
 
 ```
-volume (workspace)   Docker named volume holding /work/workspace. Holds FILES.
-  └── session        one conversation: one agent + one model + one workspace.
+volume               Docker named volume containing files.
+  └── session        one agent, one model, a primary workspace and optional mounts.
         └── turn     one prompt → one SSE stream of normalized events.
 ```
 
@@ -25,10 +25,10 @@ Invariants you can rely on:
 
 - A session has exactly **one agent** and **one model**, fixed at creation. There
   is no endpoint to change either. To switch, create another session.
-- A session has exactly **one workspace**, fixed at creation. It is the session's
-  own private one unless the create call named someone else's.
-- At most **one turn at a time per workspace** (not per session). A second turn
-  is refused with `409`, never queued.
+- A session has one primary workspace and up to 16 additional mounted volumes.
+  This configuration is fixed at creation.
+- Turns require exclusive access to their primary workspace. Additional mounts
+  allow shared reads and optional locking. Conflicts return `409` without queuing.
 - The sandbox never holds a model credential. Model traffic is proxied by a
   separate `auth-proxy` process. Nothing in this API exposes a credential, and
   `auth-proxy`'s own routes (`/_admin/*`, `/_usage/*`) are **not** part of this
@@ -112,9 +112,9 @@ retry it. `400` means the request is wrong — do not retry unchanged.
 | `GET` | `/volumes` | — | `200` `{volumes:[…]}` |
 | `POST` | `/volumes` | — | `201` volume |
 | `DELETE` | `/volumes/:id` | — | `204` |
-| `PUT` | `/sessions/:id/files` | `?path=REL[&tar=1]`, raw body | `204` |
-| `GET` | `/sessions/:id/files` | `?path=REL[&tar=1]` | `200` bytes / tar |
-| `GET` | `/sessions/:id/ls` | `?path=REL` | `200` `{path,entries}` |
+| `PUT` | `/sessions/:id/files` | `?path=REL[&mount=NAME][&tar=1]`, raw body | `204` |
+| `GET` | `/sessions/:id/files` | `?path=REL[&mount=NAME][&tar=1]` | `200` bytes / tar |
+| `GET` | `/sessions/:id/ls` | `?path=REL[&mount=NAME]` | `200` `{path,entries}` |
 | `POST` | `/sessions/:id/messages` | `{"prompt":"…"}` ≤4 MB | `200` SSE |
 | `GET` | `/sessions/:id/turns` | optional `?include=events` for DSH | `200` `{turns:[…]}` |
 | `GET` | `/sessions/:id/events` | `?replay=0` | `200` SSE |
@@ -222,6 +222,7 @@ Returned by `POST /sessions`, `POST /sessions/:id/forks`, `GET /sessions/:id`, a
   "id": "0d8b…-…",
   "forkedFrom": null,
   "profile": "default",
+  "mounts": [],
   "agent": "claude",
   "model": "claude-sonnet-4-5",
   "status": "idle",
@@ -248,7 +249,8 @@ Returned by `POST /sessions`, `POST /sessions/:id/forks`, `GET /sessions/:id`, a
 | `agentSessionId` | the agent CLI's own conversation id. Equals `id` for `claude`; `null` until turn 1 completes for `opencode`/`codex`, then discovered from the stream |
 | `capabilities.fork` | whether this session's agent supports history and forks |
 | `capabilities.transcript` | whether the turns endpoint supports `?include=events` and live `turn_start` includes the prompt |
-| `volume` | the workspace this session sees. Equals `id` when private |
+| `volume` | Primary workspace ID. Defaults to the session ID. |
+| `mounts` | Additional mounts sorted by path, with explicit `readOnly` and `lock` values. Empty for legacy sessions. |
 
 `model` can be `null` only for a session reconciled from a container predating
 per-session models. Such a session lists and deletes normally but every turn is
@@ -259,7 +261,16 @@ refused with `409`. Delete and recreate it.
 Request (`application/json`, ≤64 KB):
 
 ```json
-{ "agent": "claude", "model": "claude-sonnet-4-5", "volume": "<volume-id>", "profile": "reader" }
+{
+  "agent": "dsh",
+  "model": "deepseek-flash",
+  "volume": "11a50653-90b6-40cf-82a1-35af4422cc0c",
+  "profile": "reader",
+  "mounts": [
+    { "volume": "97c63040-29d5-406b-969b-2927c039c24b", "path": "source", "readOnly": true },
+    { "volume": "c29b151a-a765-401a-ba75-91d499ec73c6", "path": "knowledge", "readOnly": false, "lock": false }
+  ]
+}
 ```
 
 - `agent` — optional, defaults to `GET /agents` → `default`.
@@ -269,6 +280,19 @@ Request (`application/json`, ≤64 KB):
   Names match `^[a-z][a-z0-9_-]{0,62}$`. Image references are rejected.
 - `volume` — optional. An existing workspace id (a standalone volume, or another
   session's `volume`). Omit for a private workspace named after the new session.
+- `mounts` — optional array of up to 16 additional mounts. Omit for `[]`.
+  Each entry has these fields.
+
+  | Field | Meaning |
+  |---|---|
+  | `volume` | Required UUID from `GET /volumes`. Each volume can appear only once across the primary workspace and additional mounts. |
+  | `path` | Required unique, case-sensitive name matching `^[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$`. The destination is `/work/mounts/<path>`. |
+  | `readOnly` | Boolean, defaults to `true`. Docker enforces this for the agent, and the file API refuses writes. |
+  | `lock` | Boolean, defaults to `true`. Set to `false` to skip acquiring and checking locks for this mount in this session. |
+
+The primary workspace stays at `/work/workspace` and remains the working
+directory. Mounts are independent of agent and profile. Replace example UUIDs
+with existing volume IDs. Clients cannot supply host paths or Docker names.
 
 Responds `201` with the session object. The server validates these inputs before provisioning.
 
@@ -279,14 +303,17 @@ Responds `201` with the session object. The server validates these inputs before
 | `model` missing/not a string | `400` | `body must include a 'model' string; GET /agents lists them` |
 | model listing upstream down | `503` | `cannot verify models for 'claude': …` |
 | `model` not served by that agent | `400` | `unknown model 'x' for agent 'claude'; GET /agents lists the N it serves` |
+| invalid mount fields, duplicate volume or path, or more than 16 mounts | `400` | invalid mount configuration |
+| unknown additional volume | `404` | unknown volume |
 | `volume` malformed | `400` | `invalid volume id` |
 | `volume` unknown | `404` | `unknown volume 'x'; GET /volumes lists them` |
 | registry full | `429` | `session limit reached (20)` |
 
-OpenCode and DSH sessions use one container per combination of agent, workspace
-and profile. Each session has its own conversation directory. Other agents
-provision a container per session. Different profiles can share a workspace
-and its turn lock.
+OpenCode and DSH share a worker when agent, primary volume, profile and
+physical mounts match. Order and `lock` do not affect sharing. Changing a
+mount path, volume or read-only flag selects a different worker and state
+volume. Each session has its own conversation directory. Other agents
+provision a container per session. Mounts and lock settings survive restarts.
 
 A running container keeps its image until recreation. If a profile disappears,
 existing sessions retain their name. Operations that require recreating the
@@ -304,7 +331,9 @@ A shared workspace container stays available until its last session is deleted.
   flight`.
 - `?force=1` aborts this session's in-flight turn first (its SSE stream receives
   an `error` event, then ends), then deletes.
-- `force` never reaches into another session's turn.
+- `force` never reaches into another session's turn. A file operation in
+  progress on this session returns `409` even with `force=1`.
+- Additional mounts confer no ownership. Deleting the session leaves them intact.
 - The **workspace** is deleted only if this session owns it (`volume === id`)
   **and** no other session references it. A shared workspace survives, becoming
   standalone. Use `DELETE /volumes/:id` to dispose of it deliberately.
@@ -318,7 +347,7 @@ Volume object:
   "createdAt": "2026-09-09T10:00:00Z" }
 ```
 
-- `sessions` — session ids currently pointing at this workspace (0..n).
+- `sessions` — IDs of sessions using this volume as primary or additional storage, including unlocked and read-only mounts.
 - `standalone` — `true` when no session has this id, i.e. the volume is not owned
   by a session and outlives them all. A standalone volume with zero sessions is
   a parked workspace, not a leak.
@@ -329,32 +358,31 @@ Volume object:
 | `POST /volumes` | `201` new empty standalone workspace. No body required |
 | `DELETE /volumes/:id` | `204`; `404` unknown; `409 volume is in use by N session(s): …` while any session references it — including sessions whose container the reaper already stopped. There is no `?force=1` here; delete the sessions first |
 
-### Shared workspaces and the workspace lock
+### Volume locks
 
-Pointing two sessions at one `volume` gives them one set of files with nothing
-copied in either direction — two containers on one Docker volume. The sessions
-may run different agents on different models.
+Sessions can share files independently of their agent, conversation or profile.
+A turn requests an exclusive lock on its primary workspace and on every locked
+writable mount, plus a shared lock on each locked read-only mount. These requests
+are atomic. A conflict on any volume returns `409` before SSE starts and leaves
+the other volumes free. Forks and history operations that take a turn lock
+follow the same rule.
 
-What is *not* shared: the agent's own state (`/work`, holding
-`CLAUDE_CONFIG_DIR` / `CODEX_HOME` / opencode's XDG dirs), the conversation, and
-quota attribution. Only `/work/workspace` is shared, and it is the only path the
-file API can reach.
-
-The turn mutex is held **per workspace**. Consequences for a client:
-
-- `session.status === "idle"` does **not** guarantee a turn will start. A sibling
-  sharing the workspace may hold the lock, which surfaces only as `409
-  workspace is busy with a turn in session <other-id>` when you POST.
-- Handle both 409 wordings: `session is busy with another turn` (self) and
-  `workspace is busy with a turn in session <id>` (sibling).
-- Do not build a queue by polling `status`; treat `409` as the signal and retry
-  with backoff, or wait on `GET /sessions/:id/events` of the holder.
+- Multiple readers may run together. A writer conflicts with readers and writers.
+- File operations lock only the target volume. Listings and downloads take
+  shared locks, uploads take exclusive locks. A streaming download holds its
+  lock until the transfer finishes or the connection closes.
+- A mount with `lock: false` ignores other locks and takes none. This applies
+  even when another session uses that volume as its primary workspace.
+  Coordinate concurrent writes yourself. Read-only permissions and deletion
+  protection still apply. The primary workspace always participates in locking.
+- An idle session can encounter a conflict with another session or a file
+  transfer. Handle `409` by retrying with backoff.
 
 ### Container lifecycle (why calls can be slow)
 
-Containers idle longer than `IDLE_TIMEOUT_MS` (10 min) are stopped and removed;
-their volumes survive, so both the workspace and the agent's conversation state
-persist. The next `POST /messages` or file call recreates the container and
+The server stops or removes containers idle longer than `IDLE_TIMEOUT_MS`
+(10 min). Their volumes keep the workspace, additional files and conversation
+state. The next `POST /messages` or file call recreates the container and
 resumes the conversation (`claude --resume`, `codex exec resume`,
 `opencode run --session`). Expect a multi-second first call after idling; under
 `SANDBOX_RUNTIME=kata` this boots a microVM.
@@ -411,11 +439,11 @@ injected context, raw model streams, and internal tool metadata are omitted.
 
 Send `{"beforeTurnId":"<turn ID from the source session>"}` as JSON. Returns
 `201` with the new session and a `Location` header. The fork contains the history
-before the selected prompt, inherits the source agent, model and profile, and shares
-the current workspace. Send the replacement prompt through the new session's
+before the selected prompt, inherits the source agent, model, profile and all mounts
+(including lock settings), and shares the current primary workspace. Send the replacement prompt through the new session's
 `POST /messages` route. The source conversation retains its original history.
 
-Passing `profile` or `image` to the fork endpoint returns `400`.
+Passing `profile`, `image`, `volume` or `mounts` to the fork endpoint returns `400`.
 
 The child session includes the immediate parent's server session ID and the
 public turn ID from the parent's `GET /sessions/:id/turns` response. For example,
@@ -577,59 +605,59 @@ closing it ends it. `404` for an unknown session id.
 
 ## 9. Files
 
-All three routes operate strictly inside `/work/workspace` (the shared volume).
-`path` is **relative** to it. Absolute paths, `..` traversal, or anything
-resolving outside the workspace → `400`. All three call `ensureRunning`, so they
-may recreate a reaped container (and therefore may be slow, and they do refresh
-`lastActive`).
+All file routes default to the primary workspace. To target an additional
+mount, set `mount` to its configured name (`path` in the mount object).
+The request's `path` is relative to that root. For example, a session with
+the mounts above accepts these requests.
 
-The agent's own state directories under `/work` are unreachable through this
-API by design.
+```http
+GET /sessions/:id/ls?mount=source&path=.
+GET /sessions/:id/files?mount=source&path=book.epub
+GET /sessions/:id/files?mount=knowledge&path=.&tar=1
+PUT /sessions/:id/files?mount=knowledge&path=index.json
+PUT /sessions/:id/files?mount=knowledge&path=.&tar=1
+```
 
-### `PUT /sessions/:id/files?path=REL[&tar=1]`
+Invalid selectors, absolute paths, `..` components and paths through
+symbolic links return `400`. Unknown mounts return `404`. Uploading to a
+read-only mount returns `403`. Lock conflicts return `409`. All three routes
+can recreate an idle container and refresh its idle timer. The file API
+does not expose agent state directories.
+
+### `PUT /sessions/:id/files?path=REL[&mount=NAME][&tar=1]`
 
 Raw request body. Max `MAX_UPLOAD_BYTES` (64 MB). `204` on success.
 
-- Without `tar=1`: `path` names the destination **file**. Intermediate
-  directories are created. The file lands owned by `SANDBOX_UID` with mode
-  `0644`, which is what makes it editable by the agent.
-- With `tar=1`: the body is a **tar archive** and `path` names the directory to
-  extract into (created if absent).
+- Without `tar=1`, `path` names a file. The sandbox user creates missing
+  parent directories and writes the file.
+- With `tar=1`, `path` names a destination directory. Send an uncompressed
+  tar containing regular files and directories only. The server rejects
+  absolute paths, traversal, links and special files before extraction.
 
-Two footguns, both real:
+Send a nonempty body and a `Content-Type` such as `application/octet-stream`.
+Missing paths, empty bodies and malformed archives return `400`.
 
-- **Always send a `content-type` header** (any value, e.g.
-  `application/octet-stream`). The server parses the body with
-  `express.raw({type:"*/*"})`; with no content-type the body is never parsed and
-  the request "succeeds" with `204` having written nothing.
-- **Always send `content-length`.** Some clients (undici with a Buffer body) omit
-  it and a chunked body can read as empty.
-
-Errors: `400 path query parameter is required`, `400 empty request body`
-(non-tar only), `400 path must name a file`, `400 path escapes the workspace`.
-
-### `GET /sessions/:id/files?path=REL[&tar=1]`
+### `GET /sessions/:id/files?path=REL[&mount=NAME][&tar=1]`
 
 - Without `tar=1`: the file's raw bytes, `content-type:
   application/octet-stream`, plus a `content-disposition` header carrying an
   RFC 5987 filename (non-ASCII names survive). If `path` is a **directory**:
   `400 path is a directory; retry with tar=1 to download it`.
 - With `tar=1`: `content-type: application/x-tar`, a tar stream of the path
-  (file or directory). `path` defaults to `.` — the whole workspace.
+  (file or directory). `path` defaults to `.` — the whole selected volume.
 - Missing path → `404 path not found in workspace`.
 
 Downloading the whole workspace as a tar is the supported way to sync out; there
 is no manifest or delta endpoint.
 
-### `GET /sessions/:id/ls?path=REL`
+### `GET /sessions/:id/ls?path=REL[&mount=NAME]`
 
 ```json
-{ "path": "/work/workspace/src", "entries": "total 12\ndrwxr-xr-x 2 agent …\n" }
+{ "path": "/work/workspace/src", "entries": ["total 12", "drwxr-xr-x 2 agent …"] }
 ```
 
-`entries` is the **raw stdout of `ls -la`**, not structured data. Parse it only
-if you must; prefer `tar=1` downloads for anything programmatic. `404` with the
-command's stderr when the path does not exist.
+`entries` contains the nonempty lines of `ls -la`. Prefer tar downloads for
+programmatic access. A missing path returns `404`.
 
 ---
 

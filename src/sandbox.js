@@ -6,6 +6,7 @@
  * and locally discovered images supply Docker image references.
  */
 
+import { UUID_RE, mountKey, mountLabels, mountRoot, storedMounts } from "./mounts.js";
 import Docker from "dockerode";
 import tar from "tar-stream";
 import path from "node:path";
@@ -20,8 +21,8 @@ const sharedSessions = new Map();
 
 // Keep pre-profile worker and state names for the default environment.
 const suffix = profile => profile === "default" ? "" : `-${profile}`;
-const workerName = (agent, id, profile) => `${agent}-workspace-${id}${suffix(profile)}`;
-const workerVolume = (agent, id, profile) => `${agent}-state-${id}${suffix(profile)}`;
+const workerName = (agent, id, profile, mounts) => `${agent}-workspace-${id}${suffix(profile)}${mountKey(mounts)}`;
+const workerVolume = (agent, id, profile, mounts) => `${agent}-state-${id}${suffix(profile)}${mountKey(mounts)}`;
 const registrationName = (agent, id) => `${agent}-session-${id}`;
 const workerLabel = (agent) => `agent-sandbox.${agent}-worker`;
 const registrationLabel = "agent-sandbox.opencode-registration"; // Keep existing registrations discoverable.
@@ -55,8 +56,8 @@ export async function resolveProfile(profile, { existing = false } = {}) {
   return image;
 }
 
-export function bindSharedSession(id, workspaceId, adapter, profile = "default") {
-  sharedSessions.set(assertSessionId(id), { workspaceId: assertVolumeId(workspaceId), adapter, profile });
+export function bindSharedSession(id, workspaceId, adapter, profile = "default", mounts = []) {
+  sharedSessions.set(assertSessionId(id), { workspaceId: assertVolumeId(workspaceId), adapter, profile, mounts });
 }
 
 export function unbindSharedSession(id) {
@@ -68,7 +69,7 @@ export function sharedState(id) {
   return agent ? `${config.paths.volumeMount}/.${agent}-sessions/${assertSessionId(id)}` : config.paths.volumeMount;
 }
 
-export async function registerSharedSession({ id, agent, model, volumeId, forkedFrom, profile = "default" }) {
+export async function registerSharedSession({ id, agent, model, volumeId, forkedFrom, profile = "default", mounts = [] }) {
   await docker.createVolume({
     Name: registrationName(agent, assertSessionId(id)),
     Labels: {
@@ -78,6 +79,7 @@ export async function registerSharedSession({ id, agent, model, volumeId, forked
       "agent-sandbox.volume": assertVolumeId(volumeId),
       "agent-sandbox.model": model ?? "",
       [profileLabel]: profile,
+      ...mountLabels(mounts),
       ...(forkedFrom && {
         "agent-sandbox.fork-parent": forkedFrom.sessionId,
         "agent-sandbox.fork-before-turn": forkedFrom.beforeTurnId,
@@ -85,8 +87,6 @@ export async function registerSharedSession({ id, agent, model, volumeId, forked
     },
   });
 }
-
-const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 /** The injection boundary: ids become container and volume names. */
 export function assertSessionId(id) {
@@ -115,8 +115,7 @@ export function assertVolumeId(id) {
  * inside the per-session volume, so agent state stays private while the files
  * are shareable. Docker sorts mounts by destination depth, so the inner mount
  * always wins regardless of the order here.
- *
- * Exported for its own test: this one line is the whole sharing mechanism.
+ * Additional named mounts use HostConfig.Mounts for explicit read-only flags.
  */
 export function volumeBinds(sessionId, volumeId) {
   return [
@@ -127,27 +126,6 @@ export function volumeBinds(sessionId, volumeId) {
 
 export async function ping() {
   await docker.ping();
-}
-
-/**
- * Resolve a client-supplied relative path inside the workspace.
- * Rejects absolute paths, traversal, and anything landing outside /work/workspace.
- */
-export function resolveWorkspacePath(relative = ".") {
-  if (typeof relative !== "string") relative = ".";
-  if (relative.startsWith("/")) {
-    const err = new Error("path must be relative to the workspace");
-    err.status = 400;
-    throw err;
-  }
-  const resolved = path.posix.resolve(config.paths.workspace, relative);
-  const root = config.paths.workspace;
-  if (resolved !== root && !resolved.startsWith(root + "/")) {
-    const err = new Error("path escapes the workspace");
-    err.status = 400;
-    throw err;
-  }
-  return resolved;
 }
 
 /**
@@ -164,15 +142,30 @@ export function resolveWorkspacePath(relative = ".") {
  * is the unshared case; passing another session's volume id is what makes two
  * conversations see one set of files.
  */
-export async function createSandbox({ id: sessionId, agent: agentName, model, volumeId, profile }, image) {
+export async function createSandbox({ id: sessionId, agent: agentName, model, volumeId, profile, mounts = [] }, image) {
   assertSessionId(sessionId);
   assertVolumeId(volumeId);
   const { getAdapter } = await import("./agents/index.js");
   const adapter = getAdapter(agentName);
   const shared = sharedSessions.has(sessionId);
 
+  // Docker seeds empty named volumes from the image at container creation.
+  // Only /work/workspace has the agent ownership baked into the base image.
+  // Prepare writable secondary volumes there without starting a process.
+  for (const mount of mounts) {
+    if (mount.readOnly) continue;
+    const seed = await docker.createContainer({
+      Image: image,
+      HostConfig: {
+        NetworkMode: "none",
+        Binds: [`${naming.workspaceVolume(mount.volume)}:${config.paths.workspace}`],
+      },
+    });
+    await removeContainer(seed);
+  }
+
   const container = await docker.createContainer({
-    name: shared ? workerName(agentName, volumeId, profile) : naming.container(sessionId),
+    name: shared ? workerName(agentName, volumeId, profile, mounts) : naming.container(sessionId),
     Image: image,
     // The model is a label for the same reason the agent is: reconcile()
     // rebuilds the registry from Docker after a restart, and with no default
@@ -183,6 +176,7 @@ export async function createSandbox({ id: sessionId, agent: agentName, model, vo
       "agent-sandbox.agent": agentName,
       "agent-sandbox.model": model ?? "",
       [profileLabel]: profile,
+      ...mountLabels(mounts),
       // Which workspace this session is looking at. Recovered by reconcile()
       // for the same reason as the model: a session that came back bound to
       // its own empty volume instead of the shared one it was created with
@@ -199,9 +193,13 @@ export async function createSandbox({ id: sessionId, agent: agentName, model, vo
       NetworkMode: config.sandbox.network,
       // ------------------------------------
       Binds: shared ? [
-        `${workerVolume(agentName, volumeId, profile)}:${config.paths.volumeMount}`,
+        `${workerVolume(agentName, volumeId, profile, mounts)}:${config.paths.volumeMount}`,
         `${naming.workspaceVolume(volumeId)}:${config.paths.workspace}`,
       ] : volumeBinds(sessionId, volumeId),
+      Mounts: mounts.map(({ volume, path, readOnly }) => ({
+        Type: "volume", Source: naming.workspaceVolume(volume), Target: mountRoot(path),
+        ReadOnly: readOnly, VolumeOptions: { NoCopy: true },
+      })),
       Memory: config.sandbox.memoryMb * 1024 * 1024,
       NanoCpus: Math.round(config.sandbox.cpus * 1e9),
       PidsLimit: config.sandbox.pidsLimit,
@@ -260,7 +258,7 @@ function sandboxEnv(sessionId, adapter) {
 /**
  * Write a file anywhere in the sandbox.
  *
- * INTERNAL ONLY — unlike putFile(), this deliberately bypasses the workspace
+ * INTERNAL ONLY — this deliberately bypasses the workspace
  * containment check so adapters can drop config outside /work/workspace. It is
  * never reachable from an HTTP route, and every caller passes a constant path.
  *
@@ -298,7 +296,7 @@ export async function getContainer(sessionId) {
   assertSessionId(sessionId);
   const shared = sharedSessions.get(sessionId);
   const name = shared
-    ? workerName(shared.adapter.name, shared.workspaceId, shared.profile)
+    ? workerName(shared.adapter.name, shared.workspaceId, shared.profile, shared.mounts)
     : naming.container(sessionId);
   return docker.getContainer(name);
 }
@@ -404,8 +402,8 @@ export async function removeSharedState(id) {
 // registrations still need the state volume. Run only rm from the trusted
 // base image, with no workspace, network, agent environment or session worker.
 export async function removeOfflineState(id) {
-  const { adapter, workspaceId, profile } = sharedSessions.get(id);
-  const volume = workerVolume(adapter.name, workspaceId, profile);
+  const { adapter, workspaceId, profile, mounts } = sharedSessions.get(id);
+  const volume = workerVolume(adapter.name, workspaceId, profile, mounts);
   const cleanup = await docker.createContainer({
     Image: config.sandbox.image,
     Entrypoint: ["/bin/rm"],
@@ -430,10 +428,10 @@ export async function removeOfflineState(id) {
   }
 }
 
-export async function destroySharedWorker(agent, workspaceId, profile) {
+export async function destroySharedWorker(agent, workspaceId, profile, mounts) {
   assertVolumeId(workspaceId);
-  await removeContainer(docker.getContainer(workerName(agent, workspaceId, profile)));
-  await removeVolume(workerVolume(agent, workspaceId, profile));
+  await removeContainer(docker.getContainer(workerName(agent, workspaceId, profile, mounts)));
+  await removeVolume(workerVolume(agent, workspaceId, profile, mounts));
 }
 
 /**
@@ -467,7 +465,7 @@ export async function listManagedVolumes() {
       name: v.Name,
       createdAt: v.CreatedAt ?? null,
     }))
-    .filter((v) => v.id && UUID_RE.test(v.id));
+    .filter((v) => v.id && UUID_RE.test(v.id) && v.name === naming.workspaceVolume(v.id));
 }
 
 /**
@@ -582,94 +580,6 @@ export async function execCapture(sessionId, argv, opts = {}) {
   return { exitCode, stdout: lines, stderr };
 }
 
-/**
- * Write bytes into the workspace as a single file.
- *
- * Same ownership rule as writeSandboxFile(): without an explicit uid the file
- * lands as root, and an agent asked to *edit* an uploaded file can only do it
- * by unlinking and recreating — which works by accident, because the directory
- * is agent-owned, right up until something opens it for writing in place.
- */
-export async function putFile(sessionId, relPath, buffer) {
-  const abs = resolveWorkspacePath(relPath);
-  const dir = path.posix.dirname(abs);
-  const base = path.posix.basename(abs);
-
-  if (base === "." || base === "/") {
-    const err = new Error("path must name a file");
-    err.status = 400;
-    throw err;
-  }
-
-  const pack = tar.pack();
-  pack.entry(
-    { name: base, mode: 0o644, uid: config.sandbox.uid, gid: config.sandbox.uid, size: buffer.length },
-    buffer,
-  );
-  pack.finalize();
-
-  const container = await getContainer(sessionId);
-  // Docker will not create intermediate directories for us.
-  await execCapture(sessionId, ["mkdir", "-p", dir]);
-  await container.putArchive(pack, { path: dir });
-}
-
-/** Extract a tar archive into a workspace directory. */
-export async function putArchive(sessionId, relDir, tarStream) {
-  const abs = resolveWorkspacePath(relDir);
-  const container = await getContainer(sessionId);
-  await execCapture(sessionId, ["mkdir", "-p", abs]);
-  await container.putArchive(tarStream, { path: abs });
-}
-
-/** Raw tar stream of a workspace path — used directly for directory downloads. */
-export async function getArchive(sessionId, relPath) {
-  const abs = resolveWorkspacePath(relPath);
-  const container = await getContainer(sessionId);
-  try {
-    return await container.getArchive({ path: abs });
-  } catch (err) {
-    if (err.statusCode === 404) {
-      const e = new Error("path not found in workspace");
-      e.status = 404;
-      throw e;
-    }
-    throw err;
-  }
-}
-
-/**
- * Read a single file out of the workspace.
- * @returns {Promise<{name:string, buffer:Buffer}|null>} null when the path is a directory
- */
-export async function getFile(sessionId, relPath) {
-  const archive = await getArchive(sessionId, relPath);
-  const extract = tar.extract();
-
-  return new Promise((resolve, reject) => {
-    let result = null;
-
-    extract.on("entry", (header, stream, next) => {
-      if (header.type !== "file" || result) {
-        stream.resume();
-        stream.on("end", next);
-        return;
-      }
-      const chunks = [];
-      stream.on("data", (c) => chunks.push(c));
-      stream.on("end", () => {
-        result = { name: path.posix.basename(header.name), buffer: Buffer.concat(chunks) };
-        next();
-      });
-      stream.on("error", reject);
-    });
-
-    extract.on("finish", () => resolve(result));
-    extract.on("error", reject);
-    archive.pipe(extract);
-  });
-}
-
 /** Reconcile in-memory state with reality after an orchestrator restart. */
 export async function listManagedSessions() {
   const [containers, registrations] = await Promise.all([
@@ -681,20 +591,22 @@ export async function listManagedSessions() {
     const agent = container.Labels?.["agent-sandbox.agent"];
     const volume = container.Labels?.[workerLabel(agent)];
     const profile = storedProfile(container.Labels);
-    if (volume && profile) workers.set(workerName(agent, volume, profile), container);
+    const mounts = storedMounts(container.Labels);
+    if (volume && profile && mounts) workers.set(workerName(agent, volume, profile, mounts), container);
   }
   const shared = (registrations.Volumes ?? []).map(({ Labels }) => {
     const agent = Labels?.["agent-sandbox.agent"] ?? "opencode";
     const volume = Labels?.["agent-sandbox.volume"];
     const profile = storedProfile(Labels);
-    const worker = workers.get(workerName(agent, volume, profile));
+    const mounts = storedMounts(Labels);
+    const worker = mounts && workers.get(workerName(agent, volume, profile, mounts));
     // The child's registration outlives its parent. Never resolve this
     // reference through a worker, workspace owner, or live session.
     const parent = Labels?.["agent-sandbox.fork-parent"];
     const beforeTurnId = Labels?.["agent-sandbox.fork-before-turn"];
     return {
       sessionId: Labels?.["agent-sandbox.session"],
-      profile,
+      profile, mounts,
       forkedFrom: UUID_RE.test(parent) && /^[a-f0-9]{24}$/.test(beforeTurnId)
         ? { sessionId: parent, beforeTurnId } : null,
       agent,
@@ -704,12 +616,13 @@ export async function listManagedSessions() {
       containerId: worker?.Id,
       shared: true,
     };
-  }).filter(s => s.profile && UUID_RE.test(s.sessionId) && UUID_RE.test(s.volume));
+  }).filter(s => s.mounts && s.profile && UUID_RE.test(s.sessionId) && UUID_RE.test(s.volume));
   const registeredIds = new Set(shared.map(s => s.sessionId));
   const legacy = containers
     .map((c) => ({
       sessionId: c.Labels?.["agent-sandbox.session"],
       profile: storedProfile(c.Labels),
+      mounts: storedMounts(c.Labels),
       agent: c.Labels?.["agent-sandbox.agent"] ?? config.defaultAgent,
       // No fallback: a container from before this label existed yields null,
       // and the session is reconciled as unusable rather than silently
@@ -722,6 +635,6 @@ export async function listManagedSessions() {
       running: c.State === "running",
       containerId: c.Id,
     }))
-    .filter((c) => c.profile && c.sessionId && UUID_RE.test(c.sessionId) && !registeredIds.has(c.sessionId));
+    .filter((c) => c.mounts && c.profile && c.sessionId && UUID_RE.test(c.sessionId) && !registeredIds.has(c.sessionId));
   return [...shared, ...legacy];
 }

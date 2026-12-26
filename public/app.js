@@ -562,6 +562,8 @@ function renderSessionHeader() {
     `${session.turns} turn(s)`,
     session.containerRunning ? "container up" : "container reaped",
     shared,
+    ...(session.mounts ?? []).map(m =>
+      `/work/mounts/${m.path} (${m.volume.slice(0, 8)}, ${m.readOnly ? "ro" : "rw"}${m.lock ? "" : ", unlocked"})`),
   ].join(" · ");
 }
 

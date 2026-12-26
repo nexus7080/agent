@@ -1,17 +1,14 @@
 /**
  * Session registry.
  *
- * A session is: a UUID, two Docker volumes that outlive its container, and at
+ * A session has a UUID, state, a primary workspace, optional mounts and at
  * most one in-flight turn.
  *
  * Three behaviours worth knowing:
  *
- *  - Mutex, held per WORKSPACE rather than per session. Two `claude` processes
- *    writing one transcript will corrupt it, and two agents writing one
- *    workspace will corrupt each other's files, so a concurrent turn gets 409
- *    rather than being queued. Queueing would hide the conflict; the client
- *    should decide what to do. For an unshared session the two are the same
- *    thing, since its workspace id is its own id.
+ *  - Turns take an exclusive lock on the primary workspace and request
+ *    shared or exclusive access to each participating mount. File operations
+ *    lock just their target. A conflict returns 409 without queuing.
  *
  *  - Reaping. Idle containers are stopped or removed but their volumes survive, and
  *    because CLAUDE_CONFIG_DIR lives on one of them, the next turn recreates
@@ -28,6 +25,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { config } from "./config.js";
 import * as sandbox from "./sandbox.js";
 import * as events from "./events.js";
+import { normalizeMounts, mountKey, fileTarget } from "./mounts.js";
+import { acquire, busyError, conflict, turnAccess } from "./volume-locks.js";
 import * as volumes from "./volume.js";
 import { AGENT_NAMES, getAdapter } from "./agents/index.js";
 import { assertModel } from "./agent.js";
@@ -35,18 +34,6 @@ import { assertModel } from "./agent.js";
 /** @type {Map<string, {id:string, volumeId:string, createdAt:number, lastActive:number, busy:boolean, turns:number, containerId:string|null}>} */
 const sessions = new Map();
 const workers = new Map();
-
-/**
- * Held workspace locks: volumeId -> the session running a turn in it.
- *
- * Keyed by workspace, not by session, so two sessions sharing files take turns
- * instead of racing. Separate from `busy` on the session, which stays the
- * answer to "is THIS session running something" and is what publicView,
- * anyBusy() and destroy() continue to read.
- *
- * @type {Map<string, {sessionId:string, controller:AbortController|null}>}
- */
-const locks = new Map();
 
 let reaperTimer = null;
 let provisioning = 0;
@@ -63,10 +50,10 @@ function touch(s) {
   return s;
 }
 
-function workerFor(agent, volumeId, profile, containerId = null) {
-  const key = `${agent}:${volumeId}:${profile}`;
+function workerFor(agent, volumeId, profile, mounts, containerId = null) {
+  const key = `${agent}:${volumeId}:${profile}${mountKey(mounts)}`;
   if (!workers.has(key)) {
-    workers.set(key, { key, agent, volumeId, profile, containerId, lastActive: Date.now(), users: new Set(), pending: 0 });
+    workers.set(key, { key, agent, volumeId, profile, mounts, containerId, lastActive: Date.now(), users: new Set(), pending: 0 });
   }
   return workers.get(key);
 }
@@ -94,6 +81,7 @@ export function publicView(s) {
     forkedFrom: s.forkedFrom ?? null,
     agent: s.agent,
     profile: s.profile,
+    mounts: s.mounts,
     // Null only for a session reconciled from a pre-model container, which
     // cannot run a turn — see runTurn().
     model: s.model ?? null,
@@ -115,7 +103,7 @@ export function publicView(s) {
   };
 }
 
-export async function create(agentName = config.defaultAgent, model, volumeId = null, profile = "default") {
+export async function create(agentName = config.defaultAgent, model, volumeId = null, profile = "default", inputMounts = []) {
   assertCapacity();
 
   // These checks throw before anything is provisioned: an unknown agent 400s, a
@@ -123,9 +111,9 @@ export async function create(agentName = config.defaultAgent, model, volumeId = 
   // exist 404s rather than being conjured up empty. Order matters — assertModel
   // needs a valid agent to ask.
   getAdapter(agentName);
+  const mounts = normalizeMounts(inputMounts, volumeId);
   const image = await sandbox.resolveProfile(profile);
   await assertModel(agentName, model);
-  if (volumeId) await volumes.assertExists(volumeId);
 
   const id = randomUUID();
   // Its own workspace unless told otherwise. Created explicitly so it carries
@@ -134,23 +122,28 @@ export async function create(agentName = config.defaultAgent, model, volumeId = 
   const workspace = volumeId ?? id;
   assertCapacity();
   provisioning++;
+  let release;
   try {
-    await sandbox.ensureWorkspaceVolume(workspace);
-    const values = { id, agent: agentName, model, volumeId: workspace, profile };
+    const ids = mounts.map(m => m.volume);
+    if (volumeId !== null) ids.push(volumeId);
+    release = await volumes.reserve(ids);
+    if (volumeId === null) await sandbox.ensureWorkspaceVolume(workspace);
+    const values = { id, agent: agentName, model, volumeId: workspace, profile, mounts };
     if (getAdapter(agentName).sessionEnv) {
       return await createSharedSession(values, image);
     }
     const containerId = await sandbox.createSandbox(values, image);
     return register({ ...values, containerId });
   } finally {
+    release?.();
     provisioning--;
   }
 }
 
-function register({ id, agent, model, profile, volumeId, containerId = null, agentSessionId, worker, forkedFrom = null }) {
+function register({ id, agent, model, profile, volumeId, mounts, containerId = null, agentSessionId, worker, forkedFrom = null }) {
   const session = {
     id,
-    profile,
+    profile, mounts,
     forkedFrom,
     agent,
     volumeId,
@@ -170,9 +163,9 @@ function register({ id, agent, model, profile, volumeId, containerId = null, age
 
 async function createSharedSession(values, image, prepare) {
   const { id, agent, volumeId } = values;
-  const worker = workerFor(agent, volumeId, values.profile);
+  const worker = workerFor(agent, volumeId, values.profile, values.mounts);
   worker.pending++;
-  sandbox.bindSharedSession(id, volumeId, getAdapter(worker.agent), worker.profile);
+  sandbox.bindSharedSession(id, volumeId, getAdapter(worker.agent), worker.profile, worker.mounts);
   try {
     await startWorker({ ...values, worker }, image);
     const agentSessionId = prepare ? await prepare() : undefined;
@@ -196,7 +189,7 @@ async function createSharedSession(values, image, prepare) {
 async function removeUnusedWorker(worker) {
   if (worker.users.size || worker.pending) return;
   if (!worker.removing) {
-    worker.removing = sandbox.destroySharedWorker(worker.agent, worker.volumeId, worker.profile).finally(() => { worker.removing = null; });
+    worker.removing = sandbox.destroySharedWorker(worker.agent, worker.volumeId, worker.profile, worker.mounts).finally(() => { worker.removing = null; });
   }
   await worker.removing;
   if (!worker.users.size && !worker.pending) workers.delete(worker.key);
@@ -212,6 +205,7 @@ async function startWorker(s, selectedImage) {
       if (state.exists && state.running) worker.containerId = state.id;
       else {
         const image = selectedImage ?? await sandbox.resolveProfile(s.profile, { existing: true });
+        if (!selectedImage && s.mounts.length) await volumes.assertExist(s.mounts.map(m => m.volume));
         if (state.exists) await sandbox.reapContainer(id);
         worker.containerId = await sandbox.createSandbox(s, image);
       }
@@ -223,9 +217,9 @@ async function startWorker(s, selectedImage) {
 
 async function migrateOpenCode(s) {
   const { id, volumeId } = s;
-  const worker = workerFor(s.agent, volumeId, s.profile);
+  const worker = workerFor(s.agent, volumeId, s.profile, s.mounts);
   worker.pending++;
-  sandbox.bindSharedSession(id, volumeId, getAdapter(worker.agent), worker.profile);
+  sandbox.bindSharedSession(id, volumeId, getAdapter(worker.agent), worker.profile, worker.mounts);
   try {
     await s.reaping;
     await startWorker({ ...s, worker });
@@ -284,6 +278,7 @@ async function startSandbox(s) {
   // volume of its own, and one that forgot its model would come back
   // unrunnable after the next restart.
   const image = await sandbox.resolveProfile(s.profile, { existing: true });
+  if (s.mounts.length) await volumes.assertExist(s.mounts.map(m => m.volume));
   if (state.exists) await sandbox.reapContainer(id);
   s.containerId = await sandbox.createSandbox(s, image);
   return touch(s);
@@ -363,10 +358,10 @@ export async function forkBefore(id, beforeTurnId) {
     assertCapacity();
     provisioning++;
     const childId = randomUUID();
-    const { agent, model, volumeId, profile } = source;
+    const { agent, model, volumeId, profile, mounts } = source;
     try {
       const child = {
-        id: childId, agent, model, volumeId, profile,
+        id: childId, agent, model, volumeId, profile, mounts,
         forkedFrom: { sessionId: source.id, beforeTurnId },
       };
       const image = await sandbox.resolveProfile(profile, { existing: true });
@@ -379,48 +374,35 @@ export async function forkBefore(id, beforeTurnId) {
   });
 }
 
-/**
- * Which OTHER session is running a turn in this session's workspace, if any.
- *
- * Null when the workspace is free, and null when this very session holds it —
- * "you are busy" and "someone else has your files" are different answers and
- * `busy` already gives the first. Callers use this to refuse before opening a
- * stream, so the client gets a status code instead of an error event.
- */
 export function lockHolder(s) {
-  const held = locks.get(s.volumeId);
-  return held && held.sessionId !== s.id ? held.sessionId : null;
+  return conflict(turnAccess(s))?.sessionId ?? null;
 }
 
-/**
- * The 409 for "something is already running here", worded for whichever of the
- * two cases applies. Built here rather than at the route so the pre-stream
- * check and the lock itself cannot describe the same conflict differently.
- */
 export function turnConflict(s) {
-  const holder = lockHolder(s);
-  const err = new Error(
-    holder
-      ? `workspace is busy with a turn in session ${holder}`
-      : "session is busy with another turn",
-  );
-  err.status = 409;
-  return err;
+  return busyError(s.busy ? null : conflict(turnAccess(s)));
 }
 
-/**
- * Run `fn` holding the workspace's exclusive lock.
- * Throws 409 rather than queueing if a turn is already in flight in it.
- *
- * `controller` is the AbortController for the in-flight turn, if any. Storing
- * it lets `destroy(..., { force: true })` cut a busy turn loose before tearing
- * down the session.
- */
+// File access locks just the selected volume. Even unlocked I/O pins the
+// session so deletion and idle reaping cannot remove its container mid-stream.
+export async function withFile(id, name, write, fn) {
+  const s = get(id);
+  const target = fileTarget(s, name, write);
+  const access = target.lock ? [{ volume: target.volume, readOnly: !write }] : [];
+  const release = acquire(id, access, true);
+  s.files = (s.files ?? 0) + 1;
+  try {
+    return await fn(target.root);
+  } finally {
+    release();
+    s.files--;
+    touch(s);
+  }
+}
+
 export async function withLock(id, fn, { controller } = {}) {
   const s = get(id);
-  if (s.busy || locks.has(s.volumeId)) throw turnConflict(s);
-
-  locks.set(s.volumeId, { sessionId: id, controller: controller ?? null });
+  if (s.busy) throw turnConflict(s);
+  const release = acquire(id, turnAccess(s));
   s.busy = true;
   s.abortTurn = controller ? () => controller.abort() : null;
   let unlock;
@@ -429,7 +411,7 @@ export async function withLock(id, fn, { controller } = {}) {
   try {
     return await fn(s);
   } finally {
-    locks.delete(s.volumeId);
+    release();
     s.busy = false;
     s.abortTurn = null;
     s.unlocked = null;
@@ -456,6 +438,7 @@ export async function withLock(id, fn, { controller } = {}) {
  */
 export async function destroy(id, { force = false } = {}) {
   const s = get(id);
+  if (s.files) throw Object.assign(new Error("file operation in progress"), { status: 409 });
   if (s.busy) {
     if (!force || !s.abortTurn) {
       const err = new Error(s.abortTurn
@@ -473,8 +456,7 @@ export async function destroy(id, { force = false } = {}) {
     }
     await s.reaping;
     await s.starting?.catch(() => {});
-    const sharedWithOthers = [...sessions.values()].some((o) => o.id !== id && o.volumeId === s.volumeId);
-    const ownsWorkspace = s.volumeId === s.id && !sharedWithOthers && ![...workers.values()].some(worker => worker.volumeId === s.volumeId && worker.pending);
+
     if (s.worker) {
       const { worker } = s;
       if (worker.users.size > 1 || worker.pending) {
@@ -490,9 +472,12 @@ export async function destroy(id, { force = false } = {}) {
       worker.users.delete(id);
       await removeUnusedWorker(worker);
       sandbox.unbindSharedSession(id);
-      if (ownsWorkspace) await sandbox.removeWorkspaceVolume(s.volumeId);
     } else {
-      await sandbox.destroySandbox(id, { workspaceVolumeId: ownsWorkspace ? s.volumeId : null });
+      await sandbox.destroySandbox(id);
+    }
+    if (s.volumeId === id && !volumes.reserved(id) &&
+        !volumes.referencingSessions(id, list()).some(other => other !== id)) {
+      await volumes.removing(id, () => sandbox.removeWorkspaceVolume(id));
     }
     sessions.delete(id);
     events.drop(id);
@@ -517,16 +502,16 @@ async function releaseProxyQuota(id) {
  */
 export async function reconcile() {
   const found = await sandbox.listManagedSessions();
-  for (const { sessionId, agent, model, volume, running, containerId, shared, profile, forkedFrom = null } of found) {
+  for (const { sessionId, agent, model, volume, running, containerId, shared, profile, mounts, forkedFrom = null } of found) {
     if (sessions.has(sessionId)) continue;
-    const worker = shared ? workerFor(agent, volume, profile, running ? containerId : null) : undefined;
+    const worker = shared ? workerFor(agent, volume, profile, mounts, running ? containerId : null) : undefined;
     if (worker) {
       worker.users.add(sessionId);
-      sandbox.bindSharedSession(sessionId, volume, getAdapter(agent), profile);
+      sandbox.bindSharedSession(sessionId, volume, getAdapter(agent), profile, mounts);
     }
     sessions.set(sessionId, {
       id: sessionId,
-      profile,
+      profile, mounts,
       forkedFrom,
       agent,
       // Recovered from the container label, which is the only record that a
@@ -556,11 +541,12 @@ export function startReaper() {
     const cutoff = Date.now() - config.limits.idleTimeoutMs;
     for (const s of sessions.values()) {
       if (s.worker) continue;
-      if (s.deleting || s.busy || s.starting || s.reaping || s.lastActive > cutoff || s.containerId === null) continue;
+      if (s.deleting || s.busy || s.files || s.starting || s.reaping || s.lastActive > cutoff || s.containerId === null) continue;
       try {
-        // A stopped profiled or recoverable container retains its registration labels so
-        // history and branches can still be located after an app restart.
-        s.reaping = s.profile !== "default" || (AGENT_NAMES.includes(s.agent) && getAdapter(s.agent).recoverSessionId)
+        // Preserve labels for sessions with a custom layout or recoverable history.
+        const retain = s.mounts.length || s.profile !== "default" ||
+          (AGENT_NAMES.includes(s.agent) && getAdapter(s.agent).recoverSessionId);
+        s.reaping = retain
           ? sandbox.stopContainer(s.id)
           : sandbox.reapContainer(s.id);
         await s.reaping;
@@ -575,7 +561,7 @@ export function startReaper() {
     for (const worker of workers.values()) {
       const { volumeId } = worker;
       if (worker.pending || worker.starting || worker.reaping || worker.removing ||
-          locks.has(volumeId) || worker.lastActive > cutoff || !worker.containerId) continue;
+          [...worker.users].some(id => sessions.get(id)?.busy || sessions.get(id)?.files) || worker.lastActive > cutoff || !worker.containerId) continue;
       const id = worker.users.values().next().value;
       if (!id) continue;
       try {
@@ -598,5 +584,5 @@ export function stopReaper() {
 }
 
 export function anyBusy() {
-  return [...sessions.values()].some((s) => s.busy);
+  return [...sessions.values()].some((s) => s.busy || s.files);
 }

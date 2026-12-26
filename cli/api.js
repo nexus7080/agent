@@ -60,10 +60,10 @@ export function createClient({ server, token }) {
     },
 
     /** `volume` points the new session at an existing workspace instead of its own. */
-    createSession: async (agent, model, volume = null, profile) => {
+    createSession: async (agent, model, volume = null, profile, mounts) => {
       const res = await request("POST", "/sessions", {
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ agent, model, volume: volume || undefined, profile }),
+        body: JSON.stringify({ agent, model, volume: volume || undefined, profile, mounts }),
       });
       return res.json();
     },

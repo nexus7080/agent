@@ -118,8 +118,8 @@ you pass --name or detach the first.
 
 Sharing: --share makes a NEW session look at an existing session's files
 instead of getting an empty workspace of its own. What is shared is
-/work/workspace in the sandbox — the directory push/pull sync against, and the
-only one the file API can reach. Each session still keeps its own conversation
+/work/workspace in the sandbox. Automatic sync only uses this primary
+workspace. Each session still keeps its own conversation
 beside it (/work/.claude, /work/.codex, ...), so sharing files never means
 sharing transcripts. Nothing is copied — it is one volume with two sandboxes on
 it — so each sees the other's edits as they land.
@@ -382,7 +382,7 @@ async function cmdAttach(argv, rest) {
     } catch (err) {
       if (err.status === 404) {
         console.error(`[attach] session gone, recreating`);
-        session = await client.createSession(existing.agent, existing.model, null, existing.profile);
+        session = await client.createSession(existing.agent, existing.model, null, existing.profile, existing.mounts);
         existing.sessionId = session.id;
       } else throw err;
     }
@@ -392,6 +392,7 @@ async function cmdAttach(argv, rest) {
       existing.manifest = serialize(manifest);
       console.error(`[attach] seeded ${uploaded} file(s)`);
     }
+    existing.mounts = session.mounts;
     existing.profile = session.profile ?? "default";
     existing.lastActive = Date.now();
     saveAtts(atts);
@@ -428,6 +429,7 @@ async function cmdAttach(argv, rest) {
     agent: session.agent,
     model: session.model,
     profile: session.profile ?? "default",
+    mounts: session.mounts,
     volume: session.volume ?? null,
     dir: dir ? path.resolve(dir) : null,
     manifest: {},
@@ -538,6 +540,7 @@ async function cmdFork(argv, rest) {
     agent: child.agent,
     model: child.model,
     profile: child.profile ?? "default",
+    mounts: child.mounts,
     volume: child.volume,
     createdAt: Date.now(),
     lastActive: Date.now(),
@@ -657,6 +660,7 @@ async function cmdGo(argv, rest) {
     agent: session.agent,
     model: session.model,
     profile: session.profile ?? "default",
+    mounts: session.mounts,
     volume: session.volume ?? null,
     dir: dir ? path.resolve(dir) : null,
     manifest: {},
@@ -813,6 +817,9 @@ async function cmdSessions(argv, _rest) {
     console.log(
       `${String(s.id).slice(0, 8).padEnd(10)} ${String(s.agent).padEnd(10)} ${String(s.model ?? "?").padEnd(32)} ${(s.profile ?? "default").padEnd(12)} ${String(s.status).padEnd(6)} ${String(s.turns).padEnd(6)} ${shares.padEnd(9)} ${bySessionId.get(s.id) ?? "-"}`,
     );
+    for (const m of s.mounts ?? []) {
+      console.log(`  /work/mounts/${m.path}  ${m.volume}  ${m.readOnly ? "ro" : "rw"}${m.lock ? "" : " unlocked"}`);
+    }
   }
   const orphaned = sessions.filter((s) => !bySessionId.has(s.id));
   if (orphaned.length > 0) {
@@ -864,7 +871,7 @@ async function cmdVolumes(argv, rest) {
   }
   // On stderr so the table stays pipeable. Worth saying every time: which
   // directory a volume IS is the one thing the id does not tell you.
-  console.error(`\neach is mounted at /work/workspace in its sessions' sandboxes`);
+  console.error(`\nincludes primary workspaces and additional mounts`);
 }
 
 /**

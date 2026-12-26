@@ -243,7 +243,7 @@ All routes require `Authorization: Bearer $API_TOKEN` except `/healthz`.
 |---|---|---|
 | `GET` | `/profiles` | available sandbox profile names and the default |
 | `GET` | `/agents` | each adapter with the models it serves and the quota left on its subscription, + the default agent. A per-agent `error` replaces its list if that source is unreachable; `usageError` does the same for quota, independently |
-| `POST` | `/sessions` | `{"agent":"dsh", "model":"deepseek-flash"}` is one example. Omit `agent` to use the configured default. Include `volume` to share an existing workspace. Select an installed sandbox with `profile`. Returns `{id, agent, model, volume, profile, …}`. |
+| `POST` | `/sessions` | `{"agent":"dsh", "model":"deepseek-flash"}` is one example. Omit `agent` to use the configured default. Include `volume` to share an existing workspace. Select an installed sandbox with `profile`. Use `mounts` for additional volumes. Returns `{id, agent, model, volume, profile, mounts, …}`. |
 | `GET` | `/sessions` · `/sessions/:id` | list / status |
 | `GET` | `/sessions/:id/turns` | list conversation turns as `{turns: [{id, prompt, createdAt, status}]}`. For DSH, `?include=events` adds saved output to each turn |
 | `POST` | `/sessions/:id/forks` | `{"beforeTurnId":"…"}` → `201` with a new session that inherits the conversation before that turn |
@@ -307,8 +307,39 @@ using it can be deleted and new ones created against the same files. One
 derived from session A belongs to A — it survives A's deletion while others
 still reference it, but it is A that brought it into being.
 
+### Additional mounts
+
+Use `POST /sessions` to attach existing volumes alongside the primary
+workspace. For example, a reader session can mount shared books read-only
+and write notes to another volume. Replace the IDs with values from
+`GET /volumes`.
+
+```json
+{
+  "agent": "dsh",
+  "model": "deepseek-flash",
+  "profile": "reader",
+  "mounts": [
+    { "volume": "97c63040-29d5-406b-969b-2927c039c24b", "path": "source" },
+    { "volume": "c29b151a-a765-401a-ba75-91d499ec73c6", "path": "knowledge", "readOnly": false }
+  ]
+}
+```
+
+The agent sees `/work/mounts/source` and `/work/mounts/knowledge`. Use
+`GET /sessions/:id/files?mount=source&path=book.epub` to read a book.
+The same selector works for uploads, tar archives and directory listings.
+The CLI syncs only the primary workspace. Forks inherit all mounts.
+
+Both `readOnly` and `lock` default to `true`. Shared readers can run
+concurrently. A writable mount reserves its volume for the whole turn.
+Set `"lock": false` on a mount to allow concurrent access when your
+application handles coordination. This bypasses locks for that mount on
+turns and file requests. It leaves permissions and deletion protection
+intact. See [API.md](API.md) for the full rules.
+
 **Workspace and agent state.** OpenCode and DSH share a worker and its state
-volume for each combination of agent, workspace and profile. Each conversation
+volume for each combination of agent, primary workspace, profile and mount layout. Each conversation
 has its own directory on that volume. Different profiles use separate workers
 and can still mount the same workspace. For agents with a dedicated container
 per session the mounts look like this.
@@ -316,8 +347,8 @@ per session the mounts look like this.
 ```
 /work              sess-<session-id>   private. CLAUDE_CONFIG_DIR, CODEX_HOME,
                                        XDG_DATA_HOME — the agent's own state
-/work/workspace    ws-<volume-id>      shareable. The only path the file API
-                                       exposes, mounted on top of the above
+/work/workspace    ws-<volume-id>      primary workspace
+/work/mounts/<name> ws-<volume-id>     optional additional volume
 ```
 
 Sharing all of `/work` would look simpler and is wrong: `CODEX_HOME/config.toml`
@@ -325,12 +356,9 @@ carries a per-session proxy URL, rewritten every time a container is created, so
 two codex sessions on one volume would end up billing each other's quota with
 nothing in the logs to say so.
 
-**Turns take the workspace in turn.** The mutex is held per workspace rather
-than per session, so a second session starting a turn while the first is running
-gets `409 workspace is busy with a turn in session <id>` — the same refusal a
-single session already gives itself, extended to the files. Two agents editing
-one tree concurrently is not made safe by anything here; it is simply not
-allowed to start.
+**Primary workspace locking.** Only one turn can hold a primary workspace
+at a time. Conflicts return HTTP `409` before streaming starts. File
+operations lock only their target volume.
 
 **Lifecycle.** A session's own workspace is deleted with it. A shared one is
 not: it outlives every session that ever pointed at it and goes away only
@@ -417,7 +445,7 @@ explicit `--name`, then target it with `-s NAME` or by running inside its
 directory.
 
 **Sharing a workspace.** What gets shared is `/work/workspace` in the sandbox —
-the directory `push`/`pull` sync against, and the only one the file API reaches.
+the directory `push`/`pull` sync against. Additional mounts stay outside that directory.
 Each session keeps its own conversation state beside it on a private volume, so
 sharing files never means sharing transcripts. `--share` takes whichever handle
 you have — an attachment name, a session id, or a volume id — and resolves it
@@ -878,7 +906,8 @@ orchestrator can find the session after a restart.
 `claude` processes writing one transcript corrupt it; queueing would hide the
 conflict rather than surface it.
 
-**Files pushed in need an explicit uid.** `putArchive` runs as root and applies
+**File ownership.** The file API runs as `SANDBOX_USER`. The orchestrator
+writes internal adapter configuration with Docker's `putArchive`, which runs as root and applies
 the uid/gid from the tar header, which `tar-stream` defaults to `0`. Leave it
 alone and every file the orchestrator writes lands root-owned, so the agent —
 running as `SANDBOX_USER` — cannot read its own config. `SANDBOX_UID` carries
@@ -1029,7 +1058,7 @@ orchestrator reconciles its registry from Docker on boot. No database.
     The orchestrator warns about it at boot.
 
     Two operational surprises, both independent of runtime. Installed packages
-    **do not survive the reaper**: only the two volumes persist, so after
+    **do not survive the reaper**: only the volumes persist, so after
     `IDLE_TIMEOUT_MS` the container is recreated from the image and anything
     `apt`-installed is gone while the workspace and transcript persist — an
     environment that silently reverts, which reads as flakiness. Bake recurring

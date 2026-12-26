@@ -1,12 +1,9 @@
 /**
  * Workspace volumes — the unit two sessions can share.
  *
- * A volume is just a Docker named volume holding /work/workspace, so this
- * module keeps no state of its own: it lists from Docker labels and answers
- * questions about them by cross-referencing the session registry, in the same
- * spirit as session.reconcile(). Sessions are passed IN rather than imported,
- * which keeps this module free of a cycle with session.js and makes the
- * reference rules testable without Docker.
+ * Docker labels identify managed volumes. Session views identify primary and
+ * secondary references, including those without a running container. Pending
+ * reservations cover the gap between validation and registration.
  *
  * TWO KINDS, one lifecycle rule:
  *
@@ -27,7 +24,7 @@ import * as sandbox from "./sandbox.js";
 
 /** Ids of the sessions currently pointing at this volume. */
 export function referencingSessions(volumeId, sessionViews) {
-  return sessionViews.filter((s) => s.volume === volumeId).map((s) => s.id);
+  return sessionViews.filter((s) => s.volume === volumeId || s.mounts?.some(m => m.volume === volumeId)).map((s) => s.id);
 }
 
 /**
@@ -64,41 +61,61 @@ export async function list(sessionViews) {
   return volumes.map((v) => publicView(v, sessionViews));
 }
 
-/**
- * Reject a volume id no session can be created against.
- *
- * Strict for the same reason assertModel() is: without this, a typo'd id would
- * quietly create a NEW empty volume and the client would believe it was
- * sharing files with a session that cannot see any of them.
- */
-export async function assertExists(volumeId) {
-  sandbox.assertVolumeId(volumeId);
-  const volumes = await sandbox.listManagedVolumes();
-  if (!volumes.some((v) => v.id === volumeId)) {
-    const err = new Error(`unknown volume '${volumeId}'; GET /volumes lists them`);
-    err.status = 404;
-    throw err;
+// A volume can have several pending session creations or one deletion.
+const pending = new Map();
+const deleting = new Set();
+
+export function reserved(id) {
+  return pending.has(id);
+}
+
+export async function reserve(ids) {
+  for (const id of ids) {
+    sandbox.assertVolumeId(id);
+    if (deleting.has(id)) throw Object.assign(new Error("volume is being removed"), { status: 409 });
+  }
+  for (const id of ids) pending.set(id, (pending.get(id) ?? 0) + 1);
+  const release = () => {
+    for (const id of ids) {
+      if (pending.get(id) === 1) pending.delete(id);
+      else pending.set(id, pending.get(id) - 1);
+    }
+  };
+  try {
+    if (ids.length) await assertExist(ids);
+    return release;
+  } catch (error) {
+    release();
+    throw error;
   }
 }
 
-/**
- * Delete a workspace and everything in it.
- *
- * Refused while any session references it — including a session whose
- * container the reaper has already stopped, which is precisely the case
- * Docker's own in-use check would miss.
- */
-export async function remove(volumeId, sessionViews) {
-  await assertExists(volumeId);
+export async function assertExist(ids) {
+  const volumes = await sandbox.listManagedVolumes();
+  for (const id of ids) {
+    if (!volumes.some(v => v.id === id)) {
+      throw Object.assign(new Error(`unknown volume '${id}'; GET /volumes lists them`), { status: 404 });
+    }
+  }
+}
 
+// Reserve deletion before the first await so creation cannot race it.
+export async function removing(id, fn) {
+  if (reserved(id) || deleting.has(id)) throw Object.assign(new Error("volume is in use"), { status: 409 });
+  deleting.add(id);
+  try { return await fn(); } finally { deleting.delete(id); }
+}
+
+export async function remove(volumeId, sessionViews) {
+  sandbox.assertVolumeId(volumeId);
   const referencing = referencingSessions(volumeId, sessionViews);
   if (referencing.length > 0) {
-    const err = new Error(
+    throw Object.assign(new Error(
       `volume is in use by ${referencing.length} session(s): ${referencing.join(", ")}; delete them first`,
-    );
-    err.status = 409;
-    throw err;
+    ), { status: 409 });
   }
-
-  await sandbox.removeWorkspaceVolume(volumeId);
+  await removing(volumeId, async () => {
+    await assertExist([volumeId]);
+    await sandbox.removeWorkspaceVolume(volumeId);
+  });
 }
